@@ -10,25 +10,101 @@ pub mod queue;
 pub mod server;
 pub mod ytdlp;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::broadcast;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
+use tokio::sync::{broadcast, Mutex};
+use tokio::task::JoinHandle;
+
+use crate::db::Db;
 use crate::error::CoreResult;
 use crate::models::*;
+use crate::paths::app_thumbnails_dir;
+
+pub use crate::ytdlp::extract_youtube_id;
+
+#[derive(Clone)]
+pub(crate) struct CoreRuntime {
+    pub app_data_dir: PathBuf,
+    pub db: Db,
+    pub base_url: String,
+    pub token: String,
+    pub library_dir: Arc<RwLock<PathBuf>>,
+    pub event_tx: broadcast::Sender<CoreEvent>,
+    #[allow(dead_code)]
+    pub server_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl CoreRuntime {
+    pub async fn settings(&self) -> Settings {
+        // Settings were validated on write. Falling back is preferable to losing an in-flight download
+        // if a user edited the SQLite database with an external tool.
+        self.db.get_settings().unwrap_or_else(|error| {
+            tracing::warn!(%error, "Einstellungen konnten nicht gelesen werden");
+            db::default_settings()
+        })
+    }
+
+    pub async fn urls(&self) -> (String, String) {
+        (self.base_url.clone(), self.token.clone())
+    }
+
+    pub async fn video(&self, id: &str) -> CoreResult<Video> {
+        let settings = self.settings().await;
+        self.db.get_video(
+            id,
+            &PathBuf::from(settings.library_dir),
+            &self.base_url,
+            &self.token,
+        )
+    }
+
+    pub async fn job(&self, id: &str) -> CoreResult<DownloadJob> {
+        self.db.get_download(id, &self.base_url, &self.token)
+    }
+
+    pub fn emit(&self, event: CoreEvent) {
+        let _ = self.event_tx.send(event);
+    }
+}
 
 #[derive(Clone)]
 pub struct TubeVaultCore {
     pub app_data_dir: PathBuf,
     event_tx: broadcast::Sender<CoreEvent>,
+    runtime: CoreRuntime,
+    queue: queue::DownloadQueue,
 }
 
 impl TubeVaultCore {
     pub async fn init(app_data_dir: PathBuf) -> CoreResult<Arc<Self>> {
+        std::fs::create_dir_all(&app_data_dir)?;
+        let thumbnails_dir = app_thumbnails_dir(&app_data_dir);
+        std::fs::create_dir_all(&thumbnails_dir)?;
+        let db = Db::open(&app_data_dir)?;
+        let settings = db.get_settings()?;
+        let library_dir_path = PathBuf::from(&settings.library_dir);
+        std::fs::create_dir_all(&library_dir_path)?;
+        let shared_library_dir = Arc::new(RwLock::new(library_dir_path));
+        let (base_url, token, server_handle) =
+            server::start_server(db.clone(), Arc::clone(&shared_library_dir), thumbnails_dir)
+                .await?;
         let (event_tx, _) = broadcast::channel(256);
+        let runtime = CoreRuntime {
+            app_data_dir: app_data_dir.clone(),
+            db,
+            base_url,
+            token,
+            library_dir: shared_library_dir,
+            event_tx: event_tx.clone(),
+            server_handle: Arc::new(Mutex::new(Some(server_handle))),
+        };
+        let queue = queue::DownloadQueue::new(runtime.clone());
         Ok(Arc::new(Self {
             app_data_dir,
             event_tx,
+            runtime,
+            queue,
         }))
     }
 
@@ -36,148 +112,309 @@ impl TubeVaultCore {
         self.event_tx.subscribe()
     }
 
+    pub fn extract_youtube_id(url: &str) -> Option<String> {
+        ytdlp::extract_youtube_id(url)
+    }
+
     pub async fn bootstrap(&self) -> CoreResult<AppBootstrap> {
-        todo!("Implemented in Step 4")
+        let settings = self.runtime.db.get_settings()?;
+        let binary_health = media_tools::check_binaries(&settings);
+        let disk_usage = self.get_disk_usage().await?;
+        Ok(AppBootstrap {
+            server_base_url: self.runtime.base_url.clone(),
+            server_token: self.runtime.token.clone(),
+            settings,
+            binary_health,
+            disk_usage,
+        })
     }
 
     pub async fn check_connectivity(&self) -> bool {
-        false
+        connectivity::check_connectivity().await
     }
 
-    pub async fn list_videos(&self, _query: ListVideosQuery) -> CoreResult<Vec<Video>> {
-        todo!("Implemented in Step 4")
+    pub async fn list_videos(&self, query: ListVideosQuery) -> CoreResult<Vec<Video>> {
+        let settings = self.runtime.settings().await;
+        self.runtime.db.list_videos(
+            &query,
+            &PathBuf::from(settings.library_dir),
+            &self.runtime.base_url,
+            &self.runtime.token,
+        )
     }
 
-    pub async fn get_video(&self, _id: &str) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+    pub async fn get_video(&self, id: &str) -> CoreResult<Video> {
+        self.runtime.video(id).await
     }
 
-    pub async fn find_videos_by_youtube_id(&self, _youtube_id: &str) -> CoreResult<Vec<Video>> {
-        todo!("Implemented in Step 4")
+    pub async fn find_videos_by_youtube_id(&self, youtube_id: &str) -> CoreResult<Vec<Video>> {
+        let settings = self.runtime.settings().await;
+        self.runtime.db.find_videos_by_youtube_id(
+            youtube_id,
+            &PathBuf::from(settings.library_dir),
+            &self.runtime.base_url,
+            &self.runtime.token,
+        )
     }
 
-    pub async fn update_watch_progress(&self, _id: &str, _position_sec: f64) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+    pub async fn update_watch_progress(&self, id: &str, position_sec: f64) -> CoreResult<Video> {
+        self.runtime.db.update_watch_progress(id, position_sec)?;
+        self.get_video(id).await
     }
 
-    pub async fn set_video_watched(&self, _id: &str, _watched: bool) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+    pub async fn set_video_watched(&self, id: &str, watched: bool) -> CoreResult<Video> {
+        self.runtime.db.set_video_watched(id, watched)?;
+        self.get_video(id).await
     }
 
-    pub async fn delete_video(&self, _id: &str) -> CoreResult<()> {
-        todo!("Implemented in Step 4")
+    pub async fn delete_video(&self, id: &str) -> CoreResult<()> {
+        importer::delete_video(&self.runtime, id).await
     }
 
-    pub async fn delete_videos_bulk(&self, _ids: Vec<String>) -> CoreResult<u64> {
-        todo!("Implemented in Step 4")
+    pub async fn delete_videos_bulk(&self, ids: Vec<String>) -> CoreResult<u64> {
+        importer::delete_videos_bulk(&self.runtime, ids).await
     }
 
     pub async fn list_watched_for_cleanup(&self) -> CoreResult<Vec<Video>> {
-        todo!("Implemented in Step 4")
+        let settings = self.runtime.settings().await;
+        self.runtime.db.list_watched_for_cleanup(
+            &PathBuf::from(settings.library_dir),
+            &self.runtime.base_url,
+            &self.runtime.token,
+        )
     }
 
     pub async fn list_collections(&self) -> CoreResult<Vec<Collection>> {
-        todo!("Implemented in Step 4")
+        self.runtime.db.list_collections()
     }
 
-    pub async fn create_collection(&self, _name: String) -> CoreResult<Collection> {
-        todo!("Implemented in Step 4")
+    pub async fn create_collection(&self, name: String) -> CoreResult<Collection> {
+        self.runtime.db.create_collection(&name)
     }
 
-    pub async fn rename_collection(&self, _id: String, _name: String) -> CoreResult<Collection> {
-        todo!("Implemented in Step 4")
+    pub async fn rename_collection(&self, id: String, name: String) -> CoreResult<Collection> {
+        self.runtime.db.rename_collection(&id, &name)
     }
 
-    pub async fn delete_collection(&self, _id: String) -> CoreResult<()> {
-        todo!("Implemented in Step 4")
+    pub async fn delete_collection(&self, id: String) -> CoreResult<()> {
+        self.runtime.db.delete_collection(&id)
     }
 
     pub async fn set_video_collections(
         &self,
-        _video_id: String,
-        _collection_ids: Vec<String>,
+        video_id: String,
+        collection_ids: Vec<String>,
     ) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+        self.runtime
+            .db
+            .set_video_collections(&video_id, &collection_ids)?;
+        self.get_video(&video_id).await
     }
 
-    pub async fn probe_url(&self, _url: String) -> CoreResult<ProbeResult> {
-        todo!("Implemented in Step 4")
+    pub async fn probe_url(&self, url: String) -> CoreResult<ProbeResult> {
+        if url.trim().is_empty() {
+            return Err(crate::error::CoreError::InvalidInput("URL darf nicht leer sein".into()));
+        }
+        let settings = self.runtime.db.get_settings()?;
+        let url_for_probe = url.clone();
+        let info = tokio::task::spawn_blocking(move || ytdlp::probe_url(&settings, &url_for_probe))
+            .await
+            .map_err(|error| crate::error::CoreError::ExternalTool(error.to_string()))??;
+        let youtube_id = info.youtube_id.clone().or_else(|| extract_youtube_id(&url));
+        let existing_videos = match youtube_id.as_deref() {
+            Some(youtube_id) => self.find_videos_by_youtube_id(youtube_id).await?,
+            None => Vec::new(),
+        };
+        Ok(ProbeResult {
+            url,
+            youtube_id: info.youtube_id,
+            title: info.title,
+            channel: info.channel,
+            duration_sec: info.duration_sec,
+            thumbnail_url: info.thumbnail_url,
+            chapters: info.chapters,
+            presets: info.presets,
+            formats: info.formats,
+            existing_videos,
+        })
     }
 
-    pub async fn start_download(&self, _req: StartDownloadRequest) -> CoreResult<DownloadJob> {
-        todo!("Implemented in Step 4")
+    pub async fn start_download(&self, req: StartDownloadRequest) -> CoreResult<DownloadJob> {
+        self.queue.start_download(req).await
     }
 
     pub async fn list_downloads(&self) -> CoreResult<Vec<DownloadJob>> {
-        todo!("Implemented in Step 4")
+        self.runtime
+            .db
+            .list_downloads(&self.runtime.base_url, &self.runtime.token)
     }
 
-    pub async fn pause_download(&self, _id: String) -> CoreResult<DownloadJob> {
-        todo!("Implemented in Step 4")
+    pub async fn pause_download(&self, id: String) -> CoreResult<DownloadJob> {
+        self.queue.pause_download(&id).await
     }
 
-    pub async fn resume_download(&self, _id: String) -> CoreResult<DownloadJob> {
-        todo!("Implemented in Step 4")
+    pub async fn resume_download(&self, id: String) -> CoreResult<DownloadJob> {
+        self.queue.resume_download(&id).await
     }
 
     pub async fn resume_pending_downloads_on_startup(&self) -> CoreResult<usize> {
-        todo!("Implemented in Step 4")
+        self.queue.resume_pending_downloads_on_startup().await
     }
 
-    pub async fn cancel_download(&self, _id: String) -> CoreResult<()> {
-        todo!("Implemented in Step 4")
+    pub async fn cancel_download(&self, id: String) -> CoreResult<()> {
+        self.queue.cancel_download(&id).await
     }
 
-    pub async fn retry_download(&self, _id: String) -> CoreResult<DownloadJob> {
-        todo!("Implemented in Step 4")
+    pub async fn retry_download(&self, id: String) -> CoreResult<DownloadJob> {
+        self.queue.retry_download(&id).await
     }
 
     pub async fn clear_finished_downloads(&self) -> CoreResult<u64> {
-        todo!("Implemented in Step 4")
+        self.queue.clear_finished_downloads().await
     }
 
-    pub async fn import_local_file(&self, _req: ImportFileRequest) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+    pub async fn import_local_file(&self, req: ImportFileRequest) -> CoreResult<Video> {
+        importer::import_local_file(&self.runtime, req).await
     }
 
-    pub async fn enrich_video_from_url(&self, _video_id: String, _url: String) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+    pub async fn enrich_video_from_url(&self, video_id: String, url: String) -> CoreResult<Video> {
+        importer::enrich_video_from_url(&self.runtime, &video_id, &url).await
     }
 
-    pub async fn optimize_video_to_mp4(&self, _video_id: String) -> CoreResult<Video> {
-        todo!("Implemented in Step 4")
+    pub async fn optimize_video_to_mp4(&self, video_id: String) -> CoreResult<Video> {
+        importer::optimize_video_to_mp4(&self.runtime, &video_id).await
     }
 
     pub async fn get_settings(&self) -> CoreResult<Settings> {
-        todo!("Implemented in Step 4")
+        self.runtime.db.get_settings()
     }
 
-    pub async fn update_settings(&self, _settings: Settings) -> CoreResult<Settings> {
-        todo!("Implemented in Step 4")
+    pub async fn update_settings(&self, settings: Settings) -> CoreResult<Settings> {
+        let previous = self.runtime.db.get_settings()?;
+        let updated = self.runtime.db.save_settings(&settings)?;
+        if previous.library_dir != updated.library_dir {
+            let next_dir = PathBuf::from(&updated.library_dir);
+            std::fs::create_dir_all(&next_dir)?;
+            if let Ok(mut guard) = self.runtime.library_dir.write() {
+                *guard = next_dir;
+            }
+            self.runtime.emit(CoreEvent::LibraryChanged);
+        }
+        Ok(updated)
     }
 
-    pub async fn check_binaries(&self) -> CoreResult<BinaryHealth> {
-        todo!("Implemented in Step 4")
-    }
-
-    pub async fn get_disk_usage(&self) -> CoreResult<DiskUsage> {
-        todo!("Implemented in Step 4")
-    }
-
-    pub fn check_firefox_access(&self, _profile_override: Option<&str>) -> FirefoxAccessStatus {
-        FirefoxAccessStatus::NotInstalled {
-            message: "Stub".into(),
+    pub async fn verify_known_media_path(&self, path: &str) -> Result<PathBuf, String> {
+        let target = std::fs::canonicalize(Path::new(path))
+            .map_err(|_| "Mediendatei wurde nicht gefunden.".to_string())?;
+        if !target.is_file() {
+            return Err("Pfad verweist nicht auf eine gültige Datei.".to_string());
+        }
+        let videos = self
+            .list_videos(ListVideosQuery::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        let is_known = videos.iter().any(|video| {
+            std::fs::canonicalize(&video.resolved_path)
+                .map(|known| known == target)
+                .unwrap_or(false)
+        });
+        if is_known {
+            Ok(target)
+        } else {
+            Err("Datei gehört nicht zu einem Eintrag der Mediathek.".to_string())
         }
     }
 
+    pub async fn check_binaries(&self) -> CoreResult<BinaryHealth> {
+        Ok(media_tools::check_binaries(&self.runtime.db.get_settings()?))
+    }
+
+    pub async fn get_disk_usage(&self) -> CoreResult<DiskUsage> {
+        let settings = self.runtime.db.get_settings()?;
+        self.runtime.db.get_disk_usage(
+            &PathBuf::from(settings.library_dir),
+            &app_thumbnails_dir(&self.app_data_dir),
+        )
+    }
+
+    pub fn check_firefox_access(&self, profile_override: Option<&str>) -> FirefoxAccessStatus {
+        let settings = self.runtime.db.get_settings().unwrap_or_default();
+        firefox::check_firefox_access(profile_override.or(settings.firefox_profile.as_deref()))
+    }
+
     pub fn list_firefox_profiles(&self) -> CoreResult<Vec<FirefoxProfile>> {
-        Ok(vec![])
+        firefox::read_profiles_from_dir(&firefox::default_firefox_dir())
     }
 
     pub fn read_firefox_youtube_cookies(
         &self,
-        _profile_override: Option<&str>,
+        profile_override: Option<&str>,
     ) -> CoreResult<Vec<BrowserCookie>> {
-        Ok(vec![])
+        let settings = self.runtime.db.get_settings().unwrap_or_default();
+        firefox::read_firefox_youtube_cookies(profile_override.or(settings.firefox_profile.as_deref()))
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        db::default_settings()
+    }
+}
+
+impl Default for ListVideosQuery {
+    fn default() -> Self {
+        Self {
+            search: None,
+            filter: LibraryFilter::All,
+            sort: LibrarySort::Newest,
+            collection_id: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TubeVaultCore>();
+    }
+
+    #[tokio::test]
+    async fn initializes_a_persistent_core_and_bootstrap() {
+        let directory = tempfile::tempdir().unwrap();
+        let app_data = directory.path().join("app-data");
+        let library = directory.path().join("library");
+        // Use a test-owned default before constructing any downloads.
+        std::fs::create_dir_all(&app_data).unwrap();
+        let db = Db::open(&app_data).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.library_dir = library.to_string_lossy().into_owned();
+        settings.ytdlp_path = "/missing/yt-dlp".into();
+        settings.ffmpeg_path = "/missing/ffmpeg".into();
+        settings.ffprobe_path = "/missing/ffprobe".into();
+        db.save_settings(&settings).unwrap();
+        drop(db);
+        let core = TubeVaultCore::init(app_data).await.unwrap();
+        let bootstrap = core.bootstrap().await.unwrap();
+        assert!(bootstrap.server_base_url.starts_with("http://127.0.0.1:"));
+        assert!(!bootstrap.server_token.is_empty());
+        assert!(!bootstrap.binary_health.ytdlp_ok);
+        assert_eq!(bootstrap.settings.library_dir, library.to_string_lossy());
+        assert!(core.list_videos(ListVideosQuery::default()).await.unwrap().is_empty());
+        assert_eq!(TubeVaultCore::extract_youtube_id("https://youtu.be/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
+        let first = core.create_collection("Tests".into()).await.unwrap();
+        let collections = core.list_collections().await.unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0].id, first.id);
+        let duplicate = core.create_collection("Tests".into()).await;
+        assert!(duplicate.is_err());
+    }
+
+    #[test]
+    fn resolves_paths_with_the_same_public_contract() {
+        assert_eq!(crate::paths::resolve_video_path(std::path::Path::new("/library"), "x/video.mp4", true), PathBuf::from("/library/x/video.mp4"));
     }
 }

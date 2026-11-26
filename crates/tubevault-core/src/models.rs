@@ -159,6 +159,8 @@ pub struct DownloadJob {
     pub total_bytes: Option<u64>,
     pub error_message: Option<String>,
     pub video_id: Option<String>,
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
     pub collection_ids: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -223,6 +225,8 @@ pub struct StartDownloadRequest {
     pub media_type: MediaType,
     pub keep_original_codec: bool,
     pub needs_transcode: bool,
+    #[serde(default)]
+    pub chapters: Vec<Chapter>,
     pub collection_ids: Vec<String>,
 }
 

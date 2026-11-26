@@ -1,0 +1,754 @@
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::db::now;
+use crate::error::{CoreError, CoreResult};
+use crate::media_tools::{
+    generate_frame_thumbnail, needs_wkwebview_transcode, probe_media,
+    transcode_to_wkwebview_mp4,
+};
+use crate::models::*;
+use crate::paths::{
+    app_thumbnails_dir, build_managed_relative_path, make_unique_path, move_file,
+    tmp_download_dir,
+};
+use crate::ytdlp::{cookie_args, extract_youtube_id, parse_progress_line, validate_http_url};
+use crate::CoreRuntime;
+
+const PROGRESS_TEMPLATE: &str = "download:TVPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
+
+#[derive(Clone)]
+pub struct DownloadQueue {
+    command_tx: mpsc::UnboundedSender<QueueCommand>,
+    runtime: CoreRuntime,
+}
+
+struct CancellationHandle {
+    token: CancellationToken,
+    action: Arc<AtomicU8>,
+}
+
+enum QueueCommand {
+    Enqueue(String),
+    Pause(String, oneshot::Sender<CoreResult<()>>),
+    Cancel(String, oneshot::Sender<CoreResult<()>>),
+}
+
+impl DownloadQueue {
+    pub(crate) fn new(runtime: CoreRuntime) -> Self {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let dispatcher_runtime = runtime.clone();
+        tokio::spawn(async move {
+            dispatcher(dispatcher_runtime, command_rx).await;
+        });
+        Self { command_tx, runtime }
+    }
+
+    pub async fn start_download(&self, req: StartDownloadRequest) -> CoreResult<DownloadJob> {
+        let validated_url = validate_http_url(&req.url)?;
+        if req.format_selector.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "Formatwahl darf nicht leer sein".into(),
+            ));
+        }
+        let settings = self.runtime.settings().await;
+        let id = Uuid::new_v4().to_string();
+        let temp_dir = tmp_download_dir(Path::new(&settings.library_dir), &id);
+        tokio::fs::create_dir_all(&temp_dir).await?;
+        let thumbnails_dir = app_thumbnails_dir(&self.runtime.app_data_dir);
+        tokio::fs::create_dir_all(&thumbnails_dir).await?;
+        let mut local_thumbnail_path = None;
+        if let Some(thumbnail_url) = req.thumbnail_url.as_deref() {
+            let destination = thumbnails_dir.join(format!("{}.jpg", id));
+            if crate::media_tools::download_thumbnail(thumbnail_url, &destination)
+                .await
+                .is_ok()
+            {
+                local_thumbnail_path = Some(destination.to_string_lossy().into_owned());
+            }
+        }
+        let timestamp = now();
+        let job = DownloadJob {
+            id: id.clone(),
+            youtube_id: req.youtube_id.or_else(|| extract_youtube_id(validated_url.as_str())),
+            title: req.title.unwrap_or_else(|| "YouTube-Video".into()),
+            channel: req.channel.unwrap_or_else(|| "_Importiert".into()),
+            url: validated_url.to_string(),
+            local_thumbnail_path,
+            thumbnail_url: req.thumbnail_url,
+            format_selector: req.format_selector,
+            quality_label: req.quality_label,
+            media_type: req.media_type,
+            keep_original_codec: req.keep_original_codec,
+            include_sponsorblock: settings.sponsorblock_enabled,
+            needs_transcode: req.needs_transcode,
+            temp_dir: temp_dir.to_string_lossy().into_owned(),
+            status: DownloadStatus::Queued,
+            progress_pct: 0.0,
+            speed_bytes_per_sec: None,
+            eta_sec: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error_message: None,
+            video_id: None,
+            chapters: req.chapters,
+            collection_ids: req.collection_ids,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        };
+        self.runtime.db.insert_download(&job)?;
+        self.enqueue(job.id.clone())?;
+        self.emit_job(&job.id).await?;
+        self.runtime.job(&job.id).await
+    }
+
+    pub fn enqueue(&self, id: String) -> CoreResult<()> {
+        self.command_tx
+            .send(QueueCommand::Enqueue(id))
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange ist beendet".into()))
+    }
+
+    pub async fn pause_download(&self, id: &str) -> CoreResult<DownloadJob> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.command_tx
+            .send(QueueCommand::Pause(id.into(), response_tx))
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange ist beendet".into()))?;
+        response_rx
+            .await
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange antwortet nicht".into()))??;
+        self.runtime.job(id).await
+    }
+
+    pub async fn resume_download(&self, id: &str) -> CoreResult<DownloadJob> {
+        let job = self.runtime.job(id).await?;
+        if matches!(job.status, DownloadStatus::Completed | DownloadStatus::Downloading | DownloadStatus::Processing) {
+            return Err(CoreError::InvalidInput(
+                "Dieser Download kann nicht fortgesetzt werden".into(),
+            ));
+        }
+        tokio::fs::create_dir_all(&job.temp_dir).await?;
+        self.runtime
+            .db
+            .update_status(id, DownloadStatus::Queued, None, None)?;
+        self.enqueue(id.into())?;
+        self.emit_job(id).await
+    }
+
+    pub async fn cancel_download(&self, id: &str) -> CoreResult<()> {
+        let (response_tx, response_rx) = oneshot::channel();
+        self.command_tx
+            .send(QueueCommand::Cancel(id.into(), response_tx))
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange ist beendet".into()))?;
+        response_rx
+            .await
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange antwortet nicht".into()))?
+    }
+
+    pub async fn retry_download(&self, id: &str) -> CoreResult<DownloadJob> {
+        let job = self.runtime.job(id).await?;
+        if !matches!(
+            job.status,
+            DownloadStatus::Failed | DownloadStatus::Cancelled | DownloadStatus::Paused
+        ) {
+            return Err(CoreError::InvalidInput(
+                "Nur fehlgeschlagene, abgebrochene oder pausierte Downloads können neu gestartet werden".into(),
+            ));
+        }
+        let _ = tokio::fs::remove_dir_all(&job.temp_dir).await;
+        tokio::fs::create_dir_all(&job.temp_dir).await?;
+        self.runtime.db.update_status(id, DownloadStatus::Queued, None, None)?;
+        self.runtime.db.update_progress(
+            id,
+            &DownloadProgressEvent {
+                id: id.into(),
+                status: DownloadStatus::Queued,
+                progress_pct: 0.0,
+                speed_bytes_per_sec: None,
+                eta_sec: None,
+                downloaded_bytes: 0,
+                total_bytes: None,
+            },
+        )?;
+        self.enqueue(id.into())?;
+        self.emit_job(id).await
+    }
+
+    pub async fn resume_pending_downloads_on_startup(&self) -> CoreResult<usize> {
+        let (base_url, token) = self.runtime.urls().await;
+        let pending = self.runtime.db.pending_downloads(&base_url, &token)?;
+        let mut count = 0;
+        for job in pending {
+            if tokio::fs::create_dir_all(&job.temp_dir).await.is_err() {
+                continue;
+            }
+            self.runtime
+                .db
+                .update_status(&job.id, DownloadStatus::Queued, None, None)?;
+            self.enqueue(job.id.clone())?;
+            self.emit_job(&job.id).await?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub async fn clear_finished_downloads(&self) -> CoreResult<u64> {
+        let (base_url, token) = self.runtime.urls().await;
+        let finished: Vec<_> = self
+            .runtime
+            .db
+            .list_downloads(&base_url, &token)?
+            .into_iter()
+            .filter(|job| matches!(job.status, DownloadStatus::Completed | DownloadStatus::Cancelled))
+            .collect();
+        for job in &finished {
+            cleanup_job_files(job).await;
+        }
+        self.runtime.db.clear_finished()
+    }
+
+    async fn emit_job(&self, id: &str) -> CoreResult<DownloadJob> {
+        let job = self.runtime.job(id).await?;
+        self.runtime.emit(CoreEvent::DownloadStatus(DownloadStatusEvent { job: job.clone() }));
+        Ok(job)
+    }
+}
+
+async fn dispatcher(runtime: CoreRuntime, mut command_rx: mpsc::UnboundedReceiver<QueueCommand>) {
+    let mut active: HashMap<String, CancellationHandle> = HashMap::new();
+    let mut pending: VecDeque<String> = VecDeque::new();
+    let mut workers: JoinSet<String> = JoinSet::new();
+    loop {
+        let limit = runtime.settings().await.max_concurrent_downloads.max(1) as usize;
+        while active.len() < limit {
+            let Some(id) = pending.pop_front() else { break };
+            if active.contains_key(&id) {
+                continue;
+            }
+            let job = match runtime.job(&id).await {
+                Ok(job) => job,
+                Err(error) => {
+                    tracing::warn!(%error, %id, "Persistierter Download kann nicht gelesen werden");
+                    continue;
+                }
+            };
+            if !matches!(job.status, DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Processing) {
+                continue;
+            }
+            let token = CancellationToken::new();
+            let action = Arc::new(AtomicU8::new(0));
+            active.insert(
+                id.clone(),
+                CancellationHandle { token: token.clone(), action: action.clone() },
+            );
+            let worker_runtime = runtime.clone();
+            workers.spawn(async move {
+                run_download(worker_runtime, job, token, action).await;
+                id
+            });
+        }
+        if active.is_empty() {
+            let Some(command) = command_rx.recv().await else { break };
+            handle_command(&runtime, command, &active, &mut pending).await;
+            continue;
+        }
+        tokio::select! {
+            command = command_rx.recv() => {
+                let Some(command) = command else { break };
+                handle_command(&runtime, command, &active, &mut pending).await;
+            }
+            result = workers.join_next() => {
+                match result {
+                    Some(Ok(id)) => { active.remove(&id); }
+                    Some(Err(error)) => {
+                        tracing::error!(%error, "Download-Worker unerwartet beendet");
+                        // Panic paths are rare; completed jobs are reconciled on the next startup.
+                        active.retain(|_, handle| !handle.token.is_cancelled());
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+async fn handle_command(
+    runtime: &CoreRuntime,
+    command: QueueCommand,
+    active: &HashMap<String, CancellationHandle>,
+    pending: &mut VecDeque<String>,
+) {
+    match command {
+        QueueCommand::Enqueue(id) => {
+            if !active.contains_key(&id) && !pending.contains(&id) {
+                pending.push_back(id);
+            }
+        }
+        QueueCommand::Pause(id, response) => {
+            let result = pause_job(runtime, &id, active).await;
+            let _ = response.send(result);
+        }
+        QueueCommand::Cancel(id, response) => {
+            pending.retain(|pending_id| pending_id != &id);
+            let result = cancel_job(runtime, &id, active).await;
+            let _ = response.send(result);
+        }
+    }
+}
+
+async fn pause_job(
+    runtime: &CoreRuntime,
+    id: &str,
+    active: &HashMap<String, CancellationHandle>,
+) -> CoreResult<()> {
+    let job = runtime.job(id).await?;
+    if matches!(job.status, DownloadStatus::Completed | DownloadStatus::Cancelled | DownloadStatus::Failed | DownloadStatus::Paused) {
+        return Err(CoreError::InvalidInput("Dieser Download ist nicht aktiv".into()));
+    }
+    if let Some(handle) = active.get(id) {
+        handle.action.store(1, Ordering::SeqCst);
+        handle.token.cancel();
+    }
+    runtime.db.update_status(id, DownloadStatus::Paused, None, None)?;
+    emit_status(runtime, id).await
+}
+
+async fn cancel_job(
+    runtime: &CoreRuntime,
+    id: &str,
+    active: &HashMap<String, CancellationHandle>,
+) -> CoreResult<()> {
+    let job = runtime.job(id).await?;
+    if job.status == DownloadStatus::Completed {
+        return Err(CoreError::InvalidInput("Abgeschlossene Downloads können nicht abgebrochen werden".into()));
+    }
+    if let Some(handle) = active.get(id) {
+        handle.action.store(2, Ordering::SeqCst);
+        handle.token.cancel();
+    }
+    cleanup_job_files(&job).await;
+    runtime.db.update_status(id, DownloadStatus::Cancelled, None, None)?;
+    emit_status(runtime, id).await
+}
+
+async fn emit_status(runtime: &CoreRuntime, id: &str) -> CoreResult<()> {
+    let job = runtime.job(id).await?;
+    runtime.emit(CoreEvent::DownloadStatus(DownloadStatusEvent { job }));
+    Ok(())
+}
+
+async fn set_status(runtime: &CoreRuntime, id: &str, status: DownloadStatus, error: Option<&str>) -> CoreResult<()> {
+    runtime.db.update_status(id, status, error, None)?;
+    emit_status(runtime, id).await
+}
+
+async fn run_download(
+    runtime: CoreRuntime,
+    job: DownloadJob,
+    cancellation: CancellationToken,
+    action: Arc<AtomicU8>,
+) {
+    let result = execute_download(&runtime, &job, &cancellation).await;
+    if cancellation.is_cancelled() || action.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    match result {
+        Ok(video_id) => {
+            if let Err(error) = finish_job(&runtime, &job, &video_id).await {
+                tracing::error!(%error, job_id = %job.id, "Download kann nicht abgeschlossen werden");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, job_id = %job.id, "Download fehlgeschlagen");
+            if let Err(status_error) = set_status(
+                &runtime,
+                &job.id,
+                DownloadStatus::Failed,
+                Some(&error.to_string()),
+            )
+            .await
+            {
+                tracing::error!(%status_error, job_id = %job.id, "Fehlerstatus kann nicht gespeichert werden");
+            }
+        }
+    }
+}
+
+async fn execute_download(
+    runtime: &CoreRuntime,
+    job: &DownloadJob,
+    cancellation: &CancellationToken,
+) -> CoreResult<String> {
+    set_status(runtime, &job.id, DownloadStatus::Probing, None).await?;
+    let validated_url = validate_http_url(&job.url)?;
+    let settings = runtime.settings().await;
+    set_status(runtime, &job.id, DownloadStatus::Downloading, None).await?;
+    let mut final_path = run_ytdlp(runtime, job, validated_url.as_str(), &settings, cancellation).await?;
+    if cancellation.is_cancelled() {
+        return Err(CoreError::InvalidInput("Download wurde unterbrochen".into()));
+    }
+    let temp_root = tokio::fs::canonicalize(&job.temp_dir).await?;
+    if !final_path.is_absolute() {
+        final_path = Path::new(&job.temp_dir).join(final_path);
+    }
+    let valid_inside_temp = tokio::fs::canonicalize(&final_path)
+        .await
+        .ok()
+        .filter(|resolved| resolved.starts_with(&temp_root) && resolved.is_file());
+    final_path = match valid_inside_temp {
+        Some(resolved) => resolved,
+        None => find_downloaded_media(&temp_root).await?,
+    };
+    let ffprobe_path = settings.ffprobe_path.clone();
+    let probe_path = final_path.clone();
+    let mut probe = tokio::task::spawn_blocking(move || {
+        probe_media(&ffprobe_path, &probe_path)
+    })
+    .await
+    .map_err(|error| CoreError::ExternalTool(error.to_string()))??;
+    let extension = final_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("mp4")
+        .to_string();
+    let should_transcode = !job.keep_original_codec
+        && job.media_type == MediaType::Video
+        && (job.needs_transcode
+            || needs_wkwebview_transcode(
+                probe.video_codec.as_deref(),
+                probe.audio_codec.as_deref(),
+                &extension,
+            ));
+    if should_transcode {
+        set_status(runtime, &job.id, DownloadStatus::Processing, None).await?;
+        let output = Path::new(&job.temp_dir).join("tubevault-transcoded.mp4");
+        let input = final_path.clone();
+        let ffmpeg = settings.ffmpeg_path.clone();
+        let output_clone = output.clone();
+        let high_resolution = probe.height.unwrap_or(0) > 1080;
+        tokio::task::spawn_blocking(move || {
+            transcode_to_wkwebview_mp4(&ffmpeg, &input, &output_clone, high_resolution)
+        })
+        .await
+        .map_err(|error| CoreError::ExternalTool(error.to_string()))??;
+        let _ = tokio::fs::remove_file(&final_path).await;
+        final_path = output;
+        let ffprobe_path = settings.ffprobe_path.clone();
+        let probe_path = final_path.clone();
+        probe = tokio::task::spawn_blocking(move || probe_media(&ffprobe_path, &probe_path))
+            .await
+            .map_err(|error| CoreError::ExternalTool(error.to_string()))??;
+    }
+    if cancellation.is_cancelled() {
+        return Err(CoreError::InvalidInput("Download wurde unterbrochen".into()));
+    }
+    let extension = final_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("mp4");
+    let relative = build_managed_relative_path(
+        &job.channel,
+        &job.title,
+        job.youtube_id.as_deref(),
+        &job.quality_label,
+        extension,
+    );
+    let destination = make_unique_path(&Path::new(&settings.library_dir).join(&relative));
+    let source_for_move = final_path.clone();
+    let destination_for_move = destination.clone();
+    tokio::task::spawn_blocking(move || move_file(&source_for_move, &destination_for_move))
+        .await
+        .map_err(|error| CoreError::ExternalTool(error.to_string()))??;
+    let stored_path = destination
+        .strip_prefix(&settings.library_dir)
+        .map_err(|_| CoreError::InvalidInput("Ziel liegt außerhalb der Mediathek".into()))?
+        .to_string_lossy()
+        .into_owned();
+    let video_id = Uuid::new_v4().to_string();
+    let thumbnails_dir = app_thumbnails_dir(&runtime.app_data_dir);
+    tokio::fs::create_dir_all(&thumbnails_dir).await?;
+    let thumbnail = thumbnails_dir.join(format!("{}.jpg", video_id));
+    let mut thumbnail_path = None;
+    if let Some(local_thumbnail) = job.local_thumbnail_path.as_deref() {
+        if Path::new(local_thumbnail).is_file() && tokio::fs::copy(local_thumbnail, &thumbnail).await.is_ok() {
+            thumbnail_path = Some(thumbnail.to_string_lossy().into_owned());
+        }
+    }
+    if thumbnail_path.is_none() && job.media_type == MediaType::Video {
+        let thumbnail_clone = thumbnail.clone();
+        let media_path = destination.clone();
+        let ffmpeg = settings.ffmpeg_path.clone();
+        if tokio::task::spawn_blocking(move || {
+            generate_frame_thumbnail(&ffmpeg, &media_path, &thumbnail_clone)
+        })
+        .await
+        .is_ok_and(|result| result.is_ok())
+        {
+            thumbnail_path = Some(thumbnail.to_string_lossy().into_owned());
+        }
+    }
+    let video = Video {
+        id: video_id.clone(),
+        youtube_id: job.youtube_id.clone(),
+        source_url: Some(job.url.clone()),
+        title: job.title.clone(),
+        channel: job.channel.clone(),
+        description: String::new(),
+        duration_sec: probe.duration_sec,
+        file_path: stored_path,
+        resolved_path: String::new(),
+        file_exists: true,
+        is_managed_file: true,
+        file_size_bytes: probe.file_size_bytes,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        video_codec: probe.video_codec,
+        audio_codec: probe.audio_codec,
+        media_type: job.media_type,
+        quality_label: job.quality_label.clone(),
+        thumbnail_path,
+        thumbnail_url: None,
+        stream_url: String::new(),
+        chapters: if job.chapters.is_empty() {
+            probe.chapters
+        } else {
+            job.chapters.clone()
+        },
+        watch_position_sec: 0.0,
+        watched: false,
+        origin: VideoOrigin::Downloaded,
+        collection_ids: job.collection_ids.clone(),
+        created_at: now(),
+        last_watched_at: None,
+    };
+    runtime.db.insert_video(&video)?;
+    let _ = tokio::fs::remove_dir_all(&job.temp_dir).await;
+    Ok(video_id)
+}
+
+async fn finish_job(runtime: &CoreRuntime, job: &DownloadJob, video_id: &str) -> CoreResult<()> {
+    runtime.db.update_status(&job.id, DownloadStatus::Completed, None, Some(video_id))?;
+    runtime.db.update_progress(
+        &job.id,
+        &DownloadProgressEvent {
+            id: job.id.clone(),
+            status: DownloadStatus::Completed,
+            progress_pct: 100.0,
+            speed_bytes_per_sec: None,
+            eta_sec: Some(0),
+            downloaded_bytes: job.downloaded_bytes,
+            total_bytes: job.total_bytes,
+        },
+    )?;
+    emit_status(runtime, &job.id).await?;
+    runtime.emit(CoreEvent::LibraryChanged);
+    Ok(())
+}
+
+async fn run_ytdlp(
+    runtime: &CoreRuntime,
+    job: &DownloadJob,
+    validated_url: &str,
+    settings: &Settings,
+    cancellation: &CancellationToken,
+) -> CoreResult<PathBuf> {
+    let mut command = Command::new(&settings.ytdlp_path);
+    command
+        .args([
+            "--continue",
+            "--no-playlist",
+            "--newline",
+            "--embed-chapters",
+            "--paths",
+            &job.temp_dir,
+            "-o",
+            "%(title).100s [%(id)s].%(ext)s",
+            "--print",
+            "after_move:TVFINAL:%(filepath)s",
+            "--progress-template",
+            PROGRESS_TEMPLATE,
+            "-f",
+            &job.format_selector,
+            "--ffmpeg-location",
+            &settings.ffmpeg_path,
+        ])
+        .args(cookie_args(settings));
+    if job.include_sponsorblock {
+        command.args(["--sponsorblock-mark", "default"]);
+    }
+    if job.media_type == MediaType::Audio {
+        command.args(["-x", "--audio-format", "m4a"]);
+    } else {
+        command.args(["--merge-output-format", "mp4"]);
+    }
+    let mut child = command
+        .arg("--")
+        .arg(validated_url)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| CoreError::ExternalTool(format!("yt-dlp kann nicht gestartet werden: {}", error)))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| CoreError::ExternalTool("yt-dlp stdout fehlt".into()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| CoreError::ExternalTool("yt-dlp stderr fehlt".into()))?;
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut text = String::new();
+        let mut buffer = String::new();
+        while let Ok(read) = reader.read_line(&mut buffer).await {
+            if read == 0 {
+                break;
+            }
+            if text.len() < 32 * 1024 {
+                text.push_str(&buffer);
+            }
+            buffer.clear();
+        }
+        text
+    });
+    let reader_task = tokio::spawn(read_download_output(runtime.clone(), job.id.clone(), stdout));
+    let status = tokio::select! {
+        status = child.wait() => status?,
+        _ = cancellation.cancelled() => {
+            terminate_child(&mut child).await;
+            return Err(CoreError::InvalidInput("Download wurde unterbrochen".into()));
+        }
+    };
+    let (final_path, parse_error) = reader_task
+        .await
+        .map_err(|error| CoreError::ExternalTool(error.to_string()))?;
+    let stderr = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        return Err(CoreError::ExternalTool(format!(
+            "yt-dlp ({}): {}",
+            status,
+            stderr.trim()
+        )));
+    }
+    if let Some(error) = parse_error {
+        return Err(error);
+    }
+    final_path.ok_or_else(|| CoreError::ExternalTool("yt-dlp meldete keine Ausgabedatei".into()))
+}
+
+async fn read_download_output(
+    runtime: CoreRuntime,
+    job_id: String,
+    stdout: tokio::process::ChildStdout,
+) -> (Option<PathBuf>, Option<CoreError>) {
+    let mut lines = BufReader::new(stdout).lines();
+    let mut final_path = None;
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) => {
+                if let Some(path) = line.trim().strip_prefix("TVFINAL:") {
+                    final_path = Some(PathBuf::from(path));
+                }
+                let Some(progress) = parse_progress_line(&line) else { continue };
+                if last_emit.elapsed() < Duration::from_millis(150)
+                    && progress.status != "finished"
+                {
+                    continue;
+                }
+                last_emit = Instant::now();
+                let event = DownloadProgressEvent {
+                    id: job_id.clone(),
+                    status: DownloadStatus::Downloading,
+                    progress_pct: progress.progress_pct(),
+                    speed_bytes_per_sec: progress.speed_bytes_per_sec,
+                    eta_sec: progress.eta_sec,
+                    downloaded_bytes: progress.downloaded_bytes,
+                    total_bytes: progress.total_bytes,
+                };
+                if let Err(error) = runtime.db.update_progress(&job_id, &event) {
+                    return (final_path, Some(error));
+                }
+                runtime.emit(CoreEvent::DownloadProgress(event));
+            }
+            Ok(None) => return (final_path, None),
+            Err(error) => return (final_path, Some(CoreError::Io(error))),
+        }
+    }
+}
+
+async fn terminate_child(child: &mut Child) {
+    if let Some(id) = child.id() {
+        // SIGTERM lets yt-dlp finish its current write and retain usable .part files.
+        let _ = Command::new("kill").args(["-TERM", &id.to_string()]).status().await;
+    }
+    let _ = child.wait().await;
+}
+
+async fn find_downloaded_media(temp_dir: &Path) -> CoreResult<PathBuf> {
+    let mut entries = tokio::fs::read_dir(temp_dir).await?;
+    let mut candidates = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if !entry.file_type().await?.is_file() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "webm" | "m4a" | "mp3" | "opus" | "wav") {
+            candidates.push((entry.metadata().await?.len(), path));
+        }
+    }
+    candidates
+        .into_iter()
+        .max_by_key(|(size, _)| *size)
+        .map(|(_, path)| path)
+        .ok_or_else(|| CoreError::NotFound("Keine fertige Mediendatei im Arbeitsordner".into()))
+}
+
+async fn cleanup_job_files(job: &DownloadJob) {
+    let temp = Path::new(&job.temp_dir);
+    let library = job
+        .temp_dir
+        .strip_suffix(&format!(".tmp/{}", job.id))
+        .map(PathBuf::from);
+    // Only delete a folder whose final component matches the persisted download UUID.
+    if temp.file_name().and_then(|name| name.to_str()) == Some(job.id.as_str())
+        && library.is_some()
+        && tokio::fs::remove_dir_all(temp).await.is_err()
+    {
+        tracing::warn!(job_id = %job.id, "Arbeitsordner konnte nicht entfernt werden");
+    }
+    if let Some(path) = job.local_thumbnail_path.as_deref() {
+        let path = Path::new(path);
+        if path.file_stem().and_then(|name| name.to_str()) == Some(job.id.as_str()) {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_path_and_progress_formats_are_distinct() {
+        assert!(parse_progress_line("TVFINAL:/tmp/video.mp4").is_none());
+        let progress = parse_progress_line("TVPROG|downloading|10|100|NA|NA|NA").unwrap();
+        assert_eq!(progress.progress_pct(), 10.0);
+    }
+}
