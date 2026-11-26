@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { type UnlistenFn } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import type {
   AppBootstrap,
   BinaryHealth,
@@ -92,24 +93,24 @@ export async function onDownloadProgress(
   handler: (payload: DownloadProgressEvent) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {}
-  return listen<DownloadProgressEvent>('download-progress', (e) => handler(e.payload))
+  return getCurrentWebview().listen<DownloadProgressEvent>('download-progress', (e) => handler(e.payload))
 }
 
 export async function onDownloadStatus(
   handler: (payload: DownloadStatusEvent) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {}
-  return listen<DownloadStatusEvent>('download-status', (e) => handler(e.payload))
+  return getCurrentWebview().listen<DownloadStatusEvent>('download-status', (e) => handler(e.payload))
 }
 
 export async function onOnlineUrlChanged(
   handler: (payload: OnlineUrlEvent) => void,
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {}
-  return listen<OnlineUrlEvent>('online-url-changed', (e) => handler(e.payload))
+  return getCurrentWebview().listen<OnlineUrlEvent>('online-url-changed', (e) => handler(e.payload))
 }
 
 export async function onLibraryChanged(handler: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {}
-  return listen('library-changed', () => handler())
+  return getCurrentWebview().listen('library-changed', () => handler())
 }

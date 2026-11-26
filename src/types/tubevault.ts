@@ -85,6 +85,7 @@ export interface DownloadJob {
   totalBytes: number | null
   errorMessage: string | null
   videoId: string | null
+  chapters?: Chapter[]
   collectionIds: string[]
   createdAt: string
   updatedAt: string
@@ -141,6 +142,7 @@ export interface StartDownloadRequest {
   mediaType: MediaType
   keepOriginalCodec: boolean
   needsTranscode: boolean
+  chapters?: Chapter[]
   collectionIds: string[]
 }
 
