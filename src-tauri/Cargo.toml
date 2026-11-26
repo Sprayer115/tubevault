@@ -24,6 +24,6 @@ url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSDate", "NSDictionary", "NSHTTPCookie", "NSHTTPCookieStorage", "NSString", "NSURL", "NSValue", "block2"] }
-objc2-web-kit = { version = "0.3", features = ["WKHTTPCookieStore", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSDate", "NSDictionary", "NSHTTPCookie", "NSHTTPCookieStorage", "NSString", "NSURL", "NSValue", "block2"] }
+objc2-web-kit = { version = "0.3", features = ["WKHTTPCookieStore", "WKNavigation", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore"] }
 block2 = "0.6"
