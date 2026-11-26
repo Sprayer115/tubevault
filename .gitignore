@@ -1,0 +1,25 @@
+# Rust
+/target/
+/src-tauri/target/
+**/*.rs.bk
+
+# Node / Frontend
+/node_modules/
+/dist/
+.pnpm-store/
+
+# macOS / IDE
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Runtime / Local DB / Temp
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.tmp-prompts/
+.env
+.env.*
