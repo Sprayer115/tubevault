@@ -16,6 +16,14 @@ import { formatBytes, formatDuration } from '../composables/useFormatters'
 import AppModal from './AppModal.vue'
 import CollectionCheckboxes from './CollectionCheckboxes.vue'
 
+const defaultQualityPresets: Record<QualityPreset, { formatSelector: string; qualityLabel: string; mediaType: 'video' | 'audio'; needsTranscode: boolean }> = {
+  best4k: { formatSelector: 'bestvideo[height<=2160]+bestaudio/best', qualityLabel: 'Beste (bis 4K)', mediaType: 'video', needsTranscode: true },
+  p1080: { formatSelector: 'bestvideo[height<=1080]+bestaudio/best[height<=1080]', qualityLabel: '1080p', mediaType: 'video', needsTranscode: false },
+  p720: { formatSelector: 'bestvideo[height<=720]+bestaudio/best[height<=720]', qualityLabel: '720p', mediaType: 'video', needsTranscode: false },
+  p480: { formatSelector: 'bestvideo[height<=480]+bestaudio/best[height<=480]', qualityLabel: '480p', mediaType: 'video', needsTranscode: false },
+  audioOnly: { formatSelector: 'bestaudio[ext=m4a]/bestaudio', qualityLabel: 'Nur Audio (M4A)', mediaType: 'audio', needsTranscode: false },
+}
+
 const props = withDefaults(defineProps<{
   initialUrl?: string
   collections?: Collection[]
@@ -36,6 +44,7 @@ const expertOpen = ref(false)
 const keepOriginalCodec = ref(false)
 const selectedCollections = ref<string[]>([])
 const submitting = ref(false)
+const deferring = ref(false)
 const error = ref<string | null>(null)
 let probeSequence = 0
 let disposed = false
@@ -90,6 +99,36 @@ function selectPreset(preset: QualityPreset): void {
 
 function selectFormat(format: FormatStream): void {
   selectedFormatId.value = format.formatId
+}
+
+async function deferProbe(): Promise<void> {
+  const trimmed = url.value.trim()
+  if (!trimmed || deferring.value || submitting.value) return
+  const preset = defaultQualityPresets[selectedPreset.value]
+  deferring.value = true
+  error.value = null
+  try {
+    await api.startDownload({
+      url: trimmed,
+      youtubeId: null,
+      title: null,
+      channel: null,
+      thumbnailUrl: null,
+      formatSelector: preset.formatSelector,
+      qualityLabel: preset.qualityLabel,
+      mediaType: preset.mediaType,
+      keepOriginalCodec: false,
+      needsTranscode: preset.needsTranscode,
+      collectionIds: selectedCollections.value,
+      allowDeferredProbe: true,
+    })
+    emit('started')
+    emit('close')
+  } catch (errorValue) {
+    error.value = `Download konnte nicht in die Warteschlange gelegt werden: ${message(errorValue)}`
+  } finally {
+    deferring.value = false
+  }
 }
 
 async function start(): Promise<void> {
@@ -150,6 +189,15 @@ async function start(): Promise<void> {
       </div>
 
       <p v-if="error" class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-[12px] leading-5 text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300" role="alert">{{ error }}</p>
+
+      <div v-if="error && !probeResult" class="rounded-xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900 dark:bg-amber-950/40">
+        <p class="text-[12px] leading-5 text-amber-900 dark:text-amber-200">Keine Video-Infos verfügbar (offline oder Netzwerk blockiert?). Du kannst die URL trotzdem mit der Standardqualität speichern – TubeVault lädt die Infos später automatisch nach.</p>
+        <button type="button" class="button-secondary mt-3" :disabled="deferring || !url.trim()" data-testid="defer-download" @click="deferProbe">
+          <LoaderCircle v-if="deferring" :size="14" class="animate-spin" aria-hidden="true" />
+          <Download v-else :size="14" aria-hidden="true" />
+          {{ deferring ? 'Wird gespeichert…' : 'Offline in Warteschlange legen' }}
+        </button>
+      </div>
 
       <template v-if="probeResult">
         <section class="rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/70" aria-label="Video-Informationen">

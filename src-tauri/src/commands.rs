@@ -369,6 +369,44 @@ pub async fn online_reload(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn get_network_status(state: State<'_, AppState>) -> Result<NetworkStatus, String> {
+    state.core.get_network_status().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn list_known_networks(
+    state: State<'_, AppState>,
+) -> Result<Vec<KnownNetworkRule>, String> {
+    state.core.list_known_networks().await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn upsert_known_network(
+    state: State<'_, AppState>,
+    rule: KnownNetworkRule,
+) -> Result<KnownNetworkRule, String> {
+    state.core.upsert_known_network(rule).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn delete_known_network(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.core.delete_known_network(id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn override_download_network(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<DownloadJob, String> {
+    state.core.override_download_network(id).await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn resume_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    state.core.resume_all_downloads().await.map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn online_sync_firefox_cookies(
     app: AppHandle,
     state: State<'_, AppState>,

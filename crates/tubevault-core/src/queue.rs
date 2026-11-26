@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +27,8 @@ use crate::ytdlp::{cookie_args, extract_youtube_id, parse_progress_line, validat
 use crate::CoreRuntime;
 
 const PROGRESS_TEMPLATE: &str = "download:TVPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
+const RETRY_BASE_DELAY_SECS: u64 = 5;
+const RETRY_MAX_DELAY_SECS: u64 = 300;
 
 #[derive(Clone)]
 pub struct DownloadQueue {
@@ -40,7 +43,9 @@ struct CancellationHandle {
 
 enum QueueCommand {
     Enqueue(String),
-    Pause(String, oneshot::Sender<CoreResult<()>>),
+    Pause(String, PauseReason, oneshot::Sender<CoreResult<()>>),
+    NetworkChanged(NetworkStatus, oneshot::Sender<CoreResult<()>>),
+    RetryDue(String, String),
     Cancel(String, oneshot::Sender<CoreResult<()>>),
 }
 
@@ -48,8 +53,9 @@ impl DownloadQueue {
     pub(crate) fn new(runtime: CoreRuntime) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let dispatcher_runtime = runtime.clone();
+        let retry_command_tx = command_tx.clone();
         tokio::spawn(async move {
-            dispatcher(dispatcher_runtime, command_rx).await;
+            dispatcher(dispatcher_runtime, command_rx, retry_command_tx).await;
         });
         Self { command_tx, runtime }
     }
@@ -68,13 +74,16 @@ impl DownloadQueue {
         let thumbnails_dir = app_thumbnails_dir(&self.runtime.app_data_dir);
         tokio::fs::create_dir_all(&thumbnails_dir).await?;
         let mut local_thumbnail_path = None;
-        if let Some(thumbnail_url) = req.thumbnail_url.as_deref() {
-            let destination = thumbnails_dir.join(format!("{}.jpg", id));
-            if crate::media_tools::download_thumbnail(thumbnail_url, &destination)
-                .await
-                .is_ok()
-            {
-                local_thumbnail_path = Some(destination.to_string_lossy().into_owned());
+        // Deferred probing must not make putting a URL into the persistent queue depend on the network.
+        if !req.allow_deferred_probe {
+            if let Some(thumbnail_url) = req.thumbnail_url.as_deref() {
+                let destination = thumbnails_dir.join(format!("{}.jpg", id));
+                if crate::media_tools::download_thumbnail(thumbnail_url, &destination)
+                    .await
+                    .is_ok()
+                {
+                    local_thumbnail_path = Some(destination.to_string_lossy().into_owned());
+                }
             }
         }
         let timestamp = now();
@@ -103,6 +112,10 @@ impl DownloadQueue {
             video_id: None,
             chapters: req.chapters,
             collection_ids: req.collection_ids,
+            pause_reason: None,
+            manual_override: false,
+            retry_count: 0,
+            next_retry_at: None,
             created_at: timestamp.clone(),
             updated_at: timestamp,
         };
@@ -121,7 +134,7 @@ impl DownloadQueue {
     pub async fn pause_download(&self, id: &str) -> CoreResult<DownloadJob> {
         let (response_tx, response_rx) = oneshot::channel();
         self.command_tx
-            .send(QueueCommand::Pause(id.into(), response_tx))
+            .send(QueueCommand::Pause(id.into(), PauseReason::Manual, response_tx))
             .map_err(|_| CoreError::ExternalTool("Download-Warteschlange ist beendet".into()))?;
         response_rx
             .await
@@ -137,9 +150,8 @@ impl DownloadQueue {
             ));
         }
         tokio::fs::create_dir_all(&job.temp_dir).await?;
-        self.runtime
-            .db
-            .update_status(id, DownloadStatus::Queued, None, None)?;
+        self.runtime.db.update_download_pause(id, DownloadStatus::Queued, None, None)?;
+        self.runtime.db.update_download_retry(id, job.retry_count, None)?;
         self.enqueue(id.into())?;
         self.emit_job(id).await
     }
@@ -166,7 +178,8 @@ impl DownloadQueue {
         }
         let _ = tokio::fs::remove_dir_all(&job.temp_dir).await;
         tokio::fs::create_dir_all(&job.temp_dir).await?;
-        self.runtime.db.update_status(id, DownloadStatus::Queued, None, None)?;
+        self.runtime.db.update_download_pause(id, DownloadStatus::Queued, None, None)?;
+        self.runtime.db.update_download_retry(id, job.retry_count, None)?;
         self.runtime.db.update_progress(
             id,
             &DownloadProgressEvent {
@@ -201,6 +214,60 @@ impl DownloadQueue {
         Ok(count)
     }
 
+    /// Permit a single job to run in the current network despite its download policy.
+    /// The exception remains attached to this job and never changes global policy.
+    pub async fn override_download_network(&self, id: &str) -> CoreResult<DownloadJob> {
+        let job = self.runtime.job(id).await?;
+        if matches!(job.status, DownloadStatus::Completed | DownloadStatus::Cancelled) {
+            return Err(CoreError::InvalidInput(
+                "Dieser Download kann nicht fortgesetzt werden".into(),
+            ));
+        }
+        self.runtime.db.update_download_manual_override(id, true)?;
+        tokio::fs::create_dir_all(&job.temp_dir).await?;
+        if job.status == DownloadStatus::Paused {
+            self.runtime.db.update_download_pause(id, DownloadStatus::Queued, None, None)?;
+            self.runtime.db.update_download_retry(id, job.retry_count, None)?;
+        }
+        self.enqueue(id.into())?;
+        self.emit_job(id).await
+    }
+
+    /// Resume all network-paused, backoff-paused, manually paused and failed jobs without deleting partial data.
+    pub async fn resume_all_downloads(&self) -> CoreResult<usize> {
+        let (base_url, token) = self.runtime.urls().await;
+        let jobs = self.runtime.db.list_downloads(&base_url, &token)?;
+        let mut count = 0;
+        for job in jobs {
+            if !matches!(job.status, DownloadStatus::Paused | DownloadStatus::Failed) {
+                continue;
+            }
+            tokio::fs::create_dir_all(&job.temp_dir).await?;
+            self.runtime.db.update_download_pause(
+                &job.id,
+                DownloadStatus::Queued,
+                None,
+                None,
+            )?;
+            self.runtime.db.update_download_retry(&job.id, job.retry_count, None)?;
+            self.enqueue(job.id.clone())?;
+            self.emit_job(&job.id).await?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub async fn on_network_status_changed(&self, status: &NetworkStatus) -> CoreResult<()> {
+        self.runtime.set_network_status(status.clone());
+        let (response_tx, response_rx) = oneshot::channel();
+        self.command_tx
+            .send(QueueCommand::NetworkChanged(status.clone(), response_tx))
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange ist beendet".into()))?;
+        response_rx
+            .await
+            .map_err(|_| CoreError::ExternalTool("Download-Warteschlange antwortet nicht".into()))?
+    }
+
     pub async fn clear_finished_downloads(&self) -> CoreResult<u64> {
         let (base_url, token) = self.runtime.urls().await;
         let finished: Vec<_> = self
@@ -223,16 +290,25 @@ impl DownloadQueue {
     }
 }
 
-async fn dispatcher(runtime: CoreRuntime, mut command_rx: mpsc::UnboundedReceiver<QueueCommand>) {
+async fn dispatcher(
+    runtime: CoreRuntime,
+    mut command_rx: mpsc::UnboundedReceiver<QueueCommand>,
+    command_tx: mpsc::UnboundedSender<QueueCommand>,
+) {
     let mut active: HashMap<String, CancellationHandle> = HashMap::new();
     let mut pending: VecDeque<String> = VecDeque::new();
     let mut workers: JoinSet<String> = JoinSet::new();
     loop {
         let limit = runtime.settings().await.max_concurrent_downloads.max(1) as usize;
-        while active.len() < limit {
+        while active.values().filter(|handle| !handle.token.is_cancelled()).count() < limit {
             let Some(id) = pending.pop_front() else { break };
-            if active.contains_key(&id) {
-                continue;
+            if let Some(handle) = active.get(&id) {
+                if !handle.token.is_cancelled() {
+                    continue;
+                }
+                // Keep canceled work pending until its worker has been reaped.
+                pending.push_front(id);
+                break;
             }
             let job = match runtime.job(&id).await {
                 Ok(job) => job,
@@ -244,6 +320,21 @@ async fn dispatcher(runtime: CoreRuntime, mut command_rx: mpsc::UnboundedReceive
             if !matches!(job.status, DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Processing) {
                 continue;
             }
+            if !network_allows_downloads(&runtime, &job) {
+                if let Err(error) = pause_job(
+                    &runtime,
+                    &id,
+                    &active,
+                    if runtime.network_status().is_some_and(|status| !status.is_online) {
+                        PauseReason::Offline
+                    } else {
+                        PauseReason::NetworkBlocked
+                    },
+                ).await {
+                    tracing::warn!(%error, %id, "Netzwerkpause konnte nicht gespeichert werden");
+                }
+                continue;
+            }
             let token = CancellationToken::new();
             let action = Arc::new(AtomicU8::new(0));
             active.insert(
@@ -251,8 +342,9 @@ async fn dispatcher(runtime: CoreRuntime, mut command_rx: mpsc::UnboundedReceive
                 CancellationHandle { token: token.clone(), action: action.clone() },
             );
             let worker_runtime = runtime.clone();
+            let worker_command_tx = command_tx.clone();
             workers.spawn(async move {
-                run_download(worker_runtime, job, token, action).await;
+                run_download(worker_runtime, job, token, action, worker_command_tx).await;
                 id
             });
         }
@@ -289,13 +381,22 @@ async fn handle_command(
 ) {
     match command {
         QueueCommand::Enqueue(id) => {
-            if !active.contains_key(&id) && !pending.contains(&id) {
+            let active_and_running = active.get(&id).is_some_and(|handle| !handle.token.is_cancelled());
+            if !active_and_running && !pending.contains(&id) {
                 pending.push_back(id);
             }
         }
-        QueueCommand::Pause(id, response) => {
-            let result = pause_job(runtime, &id, active).await;
+        QueueCommand::Pause(id, reason, response) => {
+            pending.retain(|pending_id| pending_id != &id);
+            let result = pause_job(runtime, &id, active, reason).await;
             let _ = response.send(result);
+        }
+        QueueCommand::NetworkChanged(status, response) => {
+            let result = handle_network_changed(runtime, &status, active, pending).await;
+            let _ = response.send(result);
+        }
+        QueueCommand::RetryDue(id, expected_retry_at) => {
+            handle_retry_due(runtime, &id, &expected_retry_at, active, pending).await;
         }
         QueueCommand::Cancel(id, response) => {
             pending.retain(|pending_id| pending_id != &id);
@@ -305,20 +406,140 @@ async fn handle_command(
     }
 }
 
+async fn handle_network_changed(
+    runtime: &CoreRuntime,
+    status: &NetworkStatus,
+    active: &HashMap<String, CancellationHandle>,
+    pending: &mut VecDeque<String>,
+) -> CoreResult<()> {
+    runtime.set_network_status(status.clone());
+    let (base_url, token) = runtime.urls().await;
+    let jobs = runtime.db.list_downloads(&base_url, &token)?;
+    if !status.downloads_allowed {
+        let reason = network_pause_reason(status);
+        let mut pausable = Vec::new();
+        for job in &jobs {
+            if job.manual_override
+                || !matches!(
+                    job.status,
+                    DownloadStatus::Queued | DownloadStatus::Probing | DownloadStatus::Downloading | DownloadStatus::Processing
+                )
+            {
+                continue;
+            }
+            pausable.push(job.id.clone());
+            if let Err(error) = pause_job(runtime, &job.id, active, reason).await {
+                tracing::warn!(%error, job_id = %job.id, "Netzwerkpause konnte nicht angewendet werden");
+            }
+        }
+        pending.retain(|id| !pausable.iter().any(|paused| paused == id));
+        return Ok(());
+    }
+
+    // A network transition only resumes work explicitly held back by network state.
+    // Manual pauses and error backoff retain their own independent scheduling.
+    for job in jobs {
+        let queued = job.status == DownloadStatus::Queued;
+        let network_paused = job.status == DownloadStatus::Paused
+            && matches!(job.pause_reason, Some(PauseReason::NetworkBlocked) | Some(PauseReason::Offline));
+        if !queued && !network_paused {
+            continue;
+        }
+        if network_paused {
+            runtime.db.update_download_pause(&job.id, DownloadStatus::Queued, None, None)?;
+            runtime.db.update_download_retry(&job.id, job.retry_count, None)?;
+            if let Err(error) = emit_status(runtime, &job.id).await {
+                tracing::warn!(%error, job_id = %job.id, "Status konnte nicht gesendet werden");
+            }
+        }
+        if !pending.contains(&job.id) {
+            pending.push_back(job.id.clone());
+        }
+    }
+    Ok(())
+}
+
+fn network_allows_downloads(runtime: &CoreRuntime, job: &DownloadJob) -> bool {
+    job.manual_override
+        || runtime.network_status().is_none_or(|status| status.downloads_allowed)
+}
+
+fn network_pause_reason(status: &NetworkStatus) -> PauseReason {
+    if status.is_online {
+        PauseReason::NetworkBlocked
+    } else {
+        PauseReason::Offline
+    }
+}
+
+async fn handle_retry_due(
+    runtime: &CoreRuntime,
+    id: &str,
+    expected_retry_at: &str,
+    active: &HashMap<String, CancellationHandle>,
+    pending: &mut VecDeque<String>,
+) {
+    let job = match runtime.job(id).await {
+        Ok(job) => job,
+        Err(error) => {
+            tracing::warn!(%error, %id, "Wiederholung kann nicht gelesen werden");
+            return;
+        }
+    };
+    if job.status != DownloadStatus::Paused
+        || job.pause_reason != Some(PauseReason::ErrorBackoff)
+        || job.next_retry_at.as_deref() != Some(expected_retry_at)
+        || active.get(id).is_some_and(|handle| !handle.token.is_cancelled())
+    {
+        return;
+    }
+    let retry_count = job.retry_count;
+    if !network_allows_downloads(runtime, &job) {
+        let status = runtime.network_status();
+        let reason = status.as_ref().map_or(PauseReason::NetworkBlocked, network_pause_reason);
+        if let Err(error) = pause_job(runtime, id, active, reason).await {
+            tracing::warn!(%error, %id, "Netzwerkpause konnte nicht gespeichert werden");
+        }
+        pending.retain(|pending_id| pending_id != id);
+        return;
+    }
+    if let Err(error) = runtime.db.update_download_pause(id, DownloadStatus::Queued, None, None) {
+        tracing::warn!(%error, %id, "Wiederholung kann nicht gestartet werden");
+        return;
+    }
+    if let Err(error) = runtime.db.update_download_retry(id, retry_count, None) {
+        tracing::warn!(%error, %id, "Wiederholungsstatus kann nicht gespeichert werden");
+        return;
+    }
+    if let Err(error) = emit_status(runtime, id).await {
+        tracing::warn!(%error, %id, "Status konnte nicht gesendet werden");
+    }
+    if !pending.iter().any(|pending_id| pending_id == id) {
+        pending.push_back(id.into());
+    }
+}
+
 async fn pause_job(
     runtime: &CoreRuntime,
     id: &str,
     active: &HashMap<String, CancellationHandle>,
+    reason: PauseReason,
 ) -> CoreResult<()> {
     let job = runtime.job(id).await?;
-    if matches!(job.status, DownloadStatus::Completed | DownloadStatus::Cancelled | DownloadStatus::Failed | DownloadStatus::Paused) {
+    let can_convert_scheduled_retry = job.status == DownloadStatus::Paused
+        && job.pause_reason == Some(PauseReason::ErrorBackoff)
+        && matches!(reason, PauseReason::NetworkBlocked | PauseReason::Offline);
+    if matches!(job.status, DownloadStatus::Completed | DownloadStatus::Cancelled | DownloadStatus::Failed)
+        || (job.status == DownloadStatus::Paused && !can_convert_scheduled_retry)
+    {
         return Err(CoreError::InvalidInput("Dieser Download ist nicht aktiv".into()));
     }
     if let Some(handle) = active.get(id) {
         handle.action.store(1, Ordering::SeqCst);
         handle.token.cancel();
     }
-    runtime.db.update_status(id, DownloadStatus::Paused, None, None)?;
+    runtime.db.update_download_pause(id, DownloadStatus::Paused, Some(reason), None)?;
+    runtime.db.update_download_retry(id, job.retry_count, None)?;
     emit_status(runtime, id).await
 }
 
@@ -347,7 +568,7 @@ async fn emit_status(runtime: &CoreRuntime, id: &str) -> CoreResult<()> {
 }
 
 async fn set_status(runtime: &CoreRuntime, id: &str, status: DownloadStatus, error: Option<&str>) -> CoreResult<()> {
-    runtime.db.update_status(id, status, error, None)?;
+    runtime.db.update_download_pause(id, status, None, error)?;
     emit_status(runtime, id).await
 }
 
@@ -356,6 +577,7 @@ async fn run_download(
     job: DownloadJob,
     cancellation: CancellationToken,
     action: Arc<AtomicU8>,
+    command_tx: mpsc::UnboundedSender<QueueCommand>,
 ) {
     let result = execute_download(&runtime, &job, &cancellation).await;
     if cancellation.is_cancelled() || action.load(Ordering::SeqCst) != 0 {
@@ -369,11 +591,14 @@ async fn run_download(
         }
         Err(error) => {
             tracing::warn!(%error, job_id = %job.id, "Download fehlgeschlagen");
-            if let Err(status_error) = set_status(
+            let message = error.to_string();
+            if is_temporary_error(&error) {
+                schedule_retry(&runtime, &job.id, &message, command_tx).await;
+            } else if let Err(status_error) = set_status(
                 &runtime,
                 &job.id,
                 DownloadStatus::Failed,
-                Some(&error.to_string()),
+                Some(&message),
             )
             .await
             {
@@ -382,6 +607,64 @@ async fn run_download(
         }
     }
 }
+
+fn is_temporary_error(error: &CoreError) -> bool {
+    matches!(error, CoreError::ExternalTool(_) | CoreError::Network(_) | CoreError::Io(_))
+}
+
+async fn schedule_retry(
+    runtime: &CoreRuntime,
+    id: &str,
+    error_message: &str,
+    command_tx: mpsc::UnboundedSender<QueueCommand>,
+) {
+    let current = match runtime.job(id).await {
+        Ok(job) => job,
+        Err(error) => {
+            tracing::warn!(%error, %id, "Fehlerstatus kann nicht gelesen werden");
+            return;
+        }
+    };
+    // A concurrent manual pause, cancellation or network pause wins over automatic backoff.
+    if matches!(current.status, DownloadStatus::Paused | DownloadStatus::Cancelled | DownloadStatus::Failed) {
+        return;
+    }
+    let retry_count = current.retry_count.saturating_add(1);
+    let delay = retry_delay(current.retry_count);
+    let chrono_delay = chrono::Duration::from_std(delay).unwrap_or_else(|_| chrono::Duration::seconds(RETRY_MAX_DELAY_SECS as i64));
+    let next_retry_at = (Utc::now() + chrono_delay).to_rfc3339();
+    if let Err(error) = runtime.db.update_download_pause(
+        id,
+        DownloadStatus::Paused,
+        Some(PauseReason::ErrorBackoff),
+        Some(error_message),
+    ) {
+        tracing::error!(%error, %id, "Backoff-Status kann nicht gespeichert werden");
+        return;
+    }
+    if let Err(error) = runtime.db.update_download_retry(id, retry_count, Some(&next_retry_at)) {
+        tracing::error!(%error, %id, "Backoff-Zeitpunkt kann nicht gespeichert werden");
+        return;
+    }
+    if let Err(error) = emit_status(runtime, id).await {
+        tracing::warn!(%error, %id, "Backoff-Status kann nicht gesendet werden");
+    }
+    let retry_tx = command_tx.clone();
+    let retry_id = id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if retry_tx.send(QueueCommand::RetryDue(retry_id, next_retry_at)).is_err() {
+            tracing::warn!("Download-Warteschlange ist beendet; Wiederholung kann nicht eingereiht werden");
+        }
+    });
+}
+
+/// Exponential backoff with a bounded delay; `retry_count` is the number of failures before this retry.
+fn retry_delay(retry_count: u32) -> Duration {
+    let factor = 2u64.saturating_pow(retry_count.min(16));
+    Duration::from_secs(RETRY_BASE_DELAY_SECS.saturating_mul(factor).min(RETRY_MAX_DELAY_SECS))
+}
+
 
 async fn execute_download(
     runtime: &CoreRuntime,
@@ -563,6 +846,8 @@ async fn finish_job(runtime: &CoreRuntime, job: &DownloadJob, video_id: &str) ->
             total_bytes: job.total_bytes,
         },
     )?;
+    runtime.db.update_download_pause(&job.id, DownloadStatus::Completed, None, None)?;
+    runtime.db.update_download_retry(&job.id, 0, None)?;
     emit_status(runtime, &job.id).await?;
     runtime.emit(CoreEvent::LibraryChanged);
     Ok(())

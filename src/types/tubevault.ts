@@ -62,6 +62,32 @@ export interface Collection {
   createdAt: string
 }
 
+export type NetworkPolicyMode = 'allowAll' | 'allowlist' | 'blocklist'
+export type UnknownNetworkBehavior = 'pause' | 'allow'
+export type PauseReason = 'manual' | 'networkBlocked' | 'offline' | 'errorBackoff'
+
+export interface KnownNetworkRule {
+  id: string
+  name: string
+  ssid: string | null
+  interfaceName: string | null
+  isHotspot: boolean
+  allowed: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export interface NetworkStatus {
+  isOnline: boolean
+  ssid: string | null
+  ssidRedacted: boolean
+  interfaceName: string | null
+  isHotspot: boolean
+  downloadsAllowed: boolean
+  blockReason: string | null
+  matchedRuleId: string | null
+}
+
 export interface DownloadJob {
   id: string
   url: string
@@ -89,6 +115,10 @@ export interface DownloadJob {
   collectionIds: string[]
   createdAt: string
   updatedAt: string
+  pauseReason: PauseReason | null
+  manualOverride: boolean
+  retryCount: number
+  nextRetryAt: string | null
 }
 
 export interface QualityPresetOption {
@@ -144,6 +174,7 @@ export interface StartDownloadRequest {
   needsTranscode: boolean
   chapters?: Chapter[]
   collectionIds: string[]
+  allowDeferredProbe?: boolean
 }
 
 export interface ImportFileRequest {
@@ -168,6 +199,8 @@ export interface Settings {
   ytdlpPath: string
   ffmpegPath: string
   ffprobePath: string
+  networkPolicyMode: NetworkPolicyMode
+  unknownNetworkBehavior: UnknownNetworkBehavior
 }
 
 export interface FirefoxProfile {

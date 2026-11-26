@@ -5,6 +5,7 @@ import {
   onDownloadProgress,
   onDownloadStatus,
   onLibraryChanged,
+  onNetworkStatusChanged,
   onOptimizeProgress,
   onOnlineUrlChanged,
 } from '../api/client'
@@ -14,8 +15,10 @@ import type {
   Collection,
   DiskUsage,
   DownloadJob,
+  KnownNetworkRule,
   LibraryFilter,
   LibrarySort,
+  NetworkStatus,
   OnlineUrlEvent,
   Settings,
   Video,
@@ -51,6 +54,8 @@ const sort = ref<LibrarySort>('newest')
 const droppedFilePath = ref<string | null>(null)
 const isDraggingFile = ref(false)
 const toast = ref<string | null>(null)
+const networkStatus = ref<NetworkStatus | null>(null)
+const knownNetworks = ref<KnownNetworkRule[]>([])
 const optimizeProgress = ref<Record<string, number>>({})
 let querySequence = 0
 let toastTimer: ReturnType<typeof setTimeout> | undefined
@@ -196,6 +201,19 @@ async function refreshDownloads(): Promise<void> {
     downloads.value = await api.listDownloads()
   } catch (error) {
     if (isTauriRuntime()) notify(`Downloads konnten nicht geladen werden: ${errorMessage(error)}`)
+  }
+}
+
+async function refreshNetworkState(): Promise<void> {
+  try {
+    const [status, networks] = await Promise.all([
+      api.getNetworkStatus(),
+      api.listKnownNetworks(),
+    ])
+    networkStatus.value = status
+    knownNetworks.value = networks
+  } catch (error) {
+    if (isTauriRuntime()) notify(`Netzwerk-Status konnte nicht geladen werden: ${errorMessage(error)}`)
   }
 }
 
@@ -545,6 +563,9 @@ async function initialize(): Promise<void> {
       void refreshLibrary()
       void refreshDownloads()
     }))
+    registerUnlistener(await onNetworkStatusChanged((status) => {
+      networkStatus.value = status
+    }))
     const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow')
     registerUnlistener(await getCurrentWebviewWindow().onDragDropEvent((event) => {
       if (event.payload.type === 'enter' || event.payload.type === 'over') {
@@ -573,6 +594,7 @@ async function initialize(): Promise<void> {
     diskUsage.value = appBootstrap.diskUsage
     collections.value = collectionResult
     downloads.value = downloadResult
+    void refreshNetworkState()
     await refreshVideos()
     if (!disposed) {
       isLoading.value = false
@@ -629,6 +651,9 @@ export function useTubeVault() {
     refreshCollections,
     refreshDownloads,
     refreshDiskUsage,
+    networkStatus,
+    knownNetworks,
+    refreshNetworkState,
     checkConnectivityAndResume,
     syncFirefoxSession,
     setMode,

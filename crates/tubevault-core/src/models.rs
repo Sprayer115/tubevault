@@ -57,6 +57,56 @@ pub enum CookieSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum NetworkPolicyMode {
+    AllowAll,
+    Allowlist,
+    Blocklist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UnknownNetworkBehavior {
+    Pause,
+    Allow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PauseReason {
+    Manual,
+    NetworkBlocked,
+    Offline,
+    ErrorBackoff,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownNetworkRule {
+    pub id: String,
+    pub name: String,
+    pub ssid: Option<String>,
+    pub interface_name: Option<String>,
+    pub is_hotspot: bool,
+    pub allowed: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkStatus {
+    pub is_online: bool,
+    pub ssid: Option<String>,
+    pub ssid_redacted: bool,
+    pub interface_name: Option<String>,
+    pub is_hotspot: bool,
+    pub downloads_allowed: bool,
+    pub block_reason: Option<String>,
+    pub matched_rule_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ThemeMode {
     System,
     Dark,
@@ -162,6 +212,10 @@ pub struct DownloadJob {
     #[serde(default)]
     pub chapters: Vec<Chapter>,
     pub collection_ids: Vec<String>,
+    pub pause_reason: Option<PauseReason>,
+    pub manual_override: bool,
+    pub retry_count: u32,
+    pub next_retry_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -226,6 +280,8 @@ pub struct StartDownloadRequest {
     pub keep_original_codec: bool,
     pub needs_transcode: bool,
     #[serde(default)]
+    pub allow_deferred_probe: bool,
+    #[serde(default)]
     pub chapters: Vec<Chapter>,
     pub collection_ids: Vec<String>,
 }
@@ -256,6 +312,8 @@ pub struct Settings {
     pub ytdlp_path: String,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
+    pub network_policy_mode: NetworkPolicyMode,
+    pub unknown_network_behavior: UnknownNetworkBehavior,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -388,6 +446,7 @@ pub struct OptimizeProgressEvent {
 pub enum CoreEvent {
     DownloadProgress(DownloadProgressEvent),
     DownloadStatus(DownloadStatusEvent),
+    NetworkStatusChanged(NetworkStatus),
     OptimizeProgress(OptimizeProgressEvent),
     LibraryChanged,
 }

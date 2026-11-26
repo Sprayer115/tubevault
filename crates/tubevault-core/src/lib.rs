@@ -5,6 +5,7 @@ pub mod firefox;
 pub mod importer;
 pub mod media_tools;
 pub mod models;
+pub mod network;
 pub mod paths;
 pub mod queue;
 pub mod server;
@@ -31,6 +32,8 @@ pub(crate) struct CoreRuntime {
     pub token: String,
     pub library_dir: Arc<RwLock<PathBuf>>,
     pub event_tx: broadcast::Sender<CoreEvent>,
+    pub network_status: Arc<RwLock<Option<NetworkStatus>>>,
+    pub network_probe: network::NetworkProbe,
     #[allow(dead_code)]
     pub server_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -66,6 +69,23 @@ impl CoreRuntime {
     pub fn emit(&self, event: CoreEvent) {
         let _ = self.event_tx.send(event);
     }
+
+    pub fn network_status(&self) -> Option<NetworkStatus> {
+        self.network_status.read().ok().and_then(|status| status.clone())
+    }
+
+    pub fn set_network_status(&self, status: NetworkStatus) {
+        if let Ok(mut current) = self.network_status.write() {
+            *current = Some(status);
+        }
+    }
+
+    pub async fn current_network_status(&self) -> NetworkStatus {
+        let detected = (self.network_probe)().await;
+        let settings = self.settings().await;
+        let rules = self.db.list_known_networks().unwrap_or_default();
+        network::evaluate_policy(&detected, &settings, &rules)
+    }
 }
 
 #[derive(Clone)]
@@ -97,9 +117,12 @@ impl TubeVaultCore {
             token,
             library_dir: shared_library_dir,
             event_tx: event_tx.clone(),
+            network_status: Arc::new(RwLock::new(None)),
+            network_probe: std::sync::Arc::new(|| Box::pin(network::detect_network())),
             server_handle: Arc::new(Mutex::new(Some(server_handle))),
         };
         let queue = queue::DownloadQueue::new(runtime.clone());
+        network::spawn_network_monitor(runtime.clone(), queue.clone());
         Ok(Arc::new(Self {
             app_data_dir,
             event_tx,
@@ -131,6 +154,27 @@ impl TubeVaultCore {
 
     pub async fn check_connectivity(&self) -> bool {
         connectivity::check_connectivity().await
+    }
+
+    pub async fn get_network_status(&self) -> CoreResult<NetworkStatus> {
+        let status = self.runtime.current_network_status().await;
+        self.runtime.set_network_status(status.clone());
+        Ok(status)
+    }
+
+    pub async fn list_known_networks(&self) -> CoreResult<Vec<KnownNetworkRule>> {
+        self.runtime.db.list_known_networks()
+    }
+
+    pub async fn upsert_known_network(
+        &self,
+        rule: KnownNetworkRule,
+    ) -> CoreResult<KnownNetworkRule> {
+        self.runtime.db.upsert_known_network(&rule)
+    }
+
+    pub async fn delete_known_network(&self, id: String) -> CoreResult<()> {
+        self.runtime.db.delete_known_network(&id)
     }
 
     pub async fn list_videos(&self, query: ListVideosQuery) -> CoreResult<Vec<Video>> {
@@ -267,6 +311,14 @@ impl TubeVaultCore {
 
     pub async fn retry_download(&self, id: String) -> CoreResult<DownloadJob> {
         self.queue.retry_download(&id).await
+    }
+
+    pub async fn override_download_network(&self, id: String) -> CoreResult<DownloadJob> {
+        self.queue.override_download_network(&id).await
+    }
+
+    pub async fn resume_all_downloads(&self) -> CoreResult<usize> {
+        self.queue.resume_all_downloads().await
     }
 
     pub async fn clear_finished_downloads(&self) -> CoreResult<u64> {

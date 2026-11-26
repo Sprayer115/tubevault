@@ -13,7 +13,9 @@ import type {
   FirefoxAccessStatus,
   FirefoxProfile,
   ImportFileRequest,
+  KnownNetworkRule,
   ListVideosQuery,
+  NetworkStatus,
   OnlineUrlEvent,
   ProbeResult,
   Settings,
@@ -88,6 +90,13 @@ export const api = {
   onlineGoForward: () => call<void>('online_go_forward'),
   onlineReload: () => call<void>('online_reload'),
   onlineSyncFirefoxCookies: () => call<number>('online_sync_firefox_cookies'),
+
+  getNetworkStatus: () => call<NetworkStatus>('get_network_status'),
+  listKnownNetworks: () => call<KnownNetworkRule[]>('list_known_networks'),
+  upsertKnownNetwork: (rule: KnownNetworkRule) => call<KnownNetworkRule>('upsert_known_network', { rule }),
+  deleteKnownNetwork: (id: string) => call<void>('delete_known_network', { id }),
+  overrideDownloadNetwork: (id: string) => call<DownloadJob>('override_download_network', { id }),
+  resumeAllDownloads: () => call<number>('resume_all_downloads'),
 }
 
 export async function onDownloadProgress(
@@ -121,4 +130,11 @@ export async function onOnlineUrlChanged(
 export async function onLibraryChanged(handler: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {}
   return getCurrentWebview().listen('library-changed', () => handler())
+}
+
+export async function onNetworkStatusChanged(
+  handler: (payload: NetworkStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {}
+  return getCurrentWebview().listen<NetworkStatus>('network-status-changed', (e) => handler(e.payload))
 }

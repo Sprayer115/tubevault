@@ -8,15 +8,27 @@ import {
   FolderOpen,
   HardDrive,
   LoaderCircle,
+  Plus,
   RefreshCw,
   Settings2,
   ShieldAlert,
   TerminalSquare,
+  Trash2,
+  Wifi,
   XCircle,
 } from 'lucide-vue-next'
 import { open } from '@tauri-apps/plugin-dialog'
 import { api, isTauriRuntime } from '../api/client'
-import type { CookieSource, FirefoxAccessStatus, QualityPreset, Settings, ThemeMode } from '../types/tubevault'
+import type {
+  CookieSource,
+  FirefoxAccessStatus,
+  KnownNetworkRule,
+  NetworkPolicyMode,
+  QualityPreset,
+  Settings,
+  ThemeMode,
+  UnknownNetworkBehavior,
+} from '../types/tubevault'
 import { useTubeVault } from '../composables/useTubeVault'
 import { useTheme } from '../composables/useTheme'
 import AppModal from './AppModal.vue'
@@ -51,6 +63,86 @@ const themeOptions: { value: ThemeMode; label: string }[] = [
   { value: 'light', label: 'Hell' },
 ]
 const binaryHealth = computed(() => vault.bootstrap.value?.binaryHealth)
+
+const policyOptions: { value: NetworkPolicyMode; label: string }[] = [
+  { value: 'allowAll', label: 'Alle erlauben' },
+  { value: 'allowlist', label: 'Nur erlaubte Netzwerke (Allowlist)' },
+  { value: 'blocklist', label: 'Blockierte Netzwerke ausschließen (Blocklist)' },
+]
+const unknownBehaviorOptions: { value: UnknownNetworkBehavior; label: string }[] = [
+  { value: 'pause', label: 'Pausieren bis erlaubtes Netz verfügbar' },
+  { value: 'allow', label: 'Erlauben' },
+]
+const networkStatus = computed(() => vault.networkStatus.value)
+const knownNetworks = computed(() => vault.knownNetworks.value)
+const networkBusy = ref(false)
+const newAllowedOnAdd = ref(true)
+const currentNetworkLabel = computed(() => {
+  const status = networkStatus.value
+  if (!status) return 'Netzwerk-Status wird geladen…'
+  if (!status.isOnline) return 'Offline'
+  if (status.ssidRedacted) return status.interfaceName ?? 'WLAN (SSID verborgen)'
+  return status.ssid ?? status.interfaceName ?? 'Unbekanntes Netzwerk'
+})
+const canAddCurrentNetwork = computed(() => {
+  const status = networkStatus.value
+  return !!status && status.isOnline && !!(status.ssid || status.interfaceName) && !status.ssidRedacted
+})
+
+async function addCurrentNetwork(): Promise<void> {
+  const status = networkStatus.value
+  if (!status || !canAddCurrentNetwork.value || networkBusy.value) return
+  const name = status.ssid ?? status.interfaceName ?? 'Netzwerk'
+  const now = new Date().toISOString()
+  const rule: KnownNetworkRule = {
+    id: '',
+    name,
+    ssid: status.ssid,
+    interfaceName: status.interfaceName,
+    isHotspot: status.isHotspot,
+    allowed: newAllowedOnAdd.value,
+    createdAt: now,
+    updatedAt: now,
+  }
+  networkBusy.value = true
+  error.value = null
+  try {
+    await api.upsertKnownNetwork(rule)
+    await vault.refreshNetworkState()
+  } catch (errorValue) {
+    error.value = `Netzwerk konnte nicht gespeichert werden: ${errorValue instanceof Error ? errorValue.message : String(errorValue)}`
+  } finally {
+    networkBusy.value = false
+  }
+}
+
+async function toggleNetworkRule(rule: KnownNetworkRule): Promise<void> {
+  if (networkBusy.value) return
+  networkBusy.value = true
+  error.value = null
+  try {
+    await api.upsertKnownNetwork({ ...rule, allowed: !rule.allowed, updatedAt: new Date().toISOString() })
+    await vault.refreshNetworkState()
+  } catch (errorValue) {
+    error.value = `Netzwerkregel konnte nicht aktualisiert werden: ${errorValue instanceof Error ? errorValue.message : String(errorValue)}`
+  } finally {
+    networkBusy.value = false
+  }
+}
+
+async function removeNetworkRule(rule: KnownNetworkRule): Promise<void> {
+  if (networkBusy.value) return
+  networkBusy.value = true
+  error.value = null
+  try {
+    await api.deleteKnownNetwork(rule.id)
+    await vault.refreshNetworkState()
+  } catch (errorValue) {
+    error.value = `Netzwerkregel konnte nicht gelöscht werden: ${errorValue instanceof Error ? errorValue.message : String(errorValue)}`
+  } finally {
+    networkBusy.value = false
+  }
+}
 
 async function checkFirefox(): Promise<void> {
   if (draft.value.cookieSource !== 'firefox' || !isTauriRuntime()) return
@@ -126,6 +218,7 @@ watch(() => draft.value.firefoxProfile, () => {
 onMounted(() => {
   theme.setTheme(props.settings.theme)
   void checkFirefox()
+  void vault.refreshNetworkState()
 })
 </script>
 
@@ -208,6 +301,53 @@ onMounted(() => {
           <span><span class="block text-[12px] font-medium text-zinc-800 dark:text-zinc-200">SponsorBlock-Markierungen</span><span class="mt-0.5 block text-[11px] text-zinc-500">Gesponserte Abschnitte in Kapiteln kennzeichnen</span></span>
           <input v-model="draft.sponsorblockEnabled" type="checkbox" class="size-4 shrink-0 accent-rose-600" />
         </label>
+      </section>
+
+      <section class="border-t border-zinc-100 pt-5 dark:border-zinc-800" aria-labelledby="settings-networks">
+        <h2 id="settings-networks" class="mb-3 flex items-center gap-2 text-[14px] font-semibold text-zinc-900 dark:text-zinc-100"><Wifi :size="16" class="text-zinc-400" /> Bekannte Netzwerke & Download-Regeln</h2>
+
+        <label for="network-policy" class="field-label">Richtlinie</label>
+        <select id="network-policy" v-model="draft.networkPolicyMode" class="field" data-testid="network-policy-mode">
+          <option v-for="option in policyOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+
+        <label for="unknown-network" class="field-label mt-4">Standardverhalten für unbekannte Netzwerke</label>
+        <select id="unknown-network" v-model="draft.unknownNetworkBehavior" class="field" data-testid="unknown-network-behavior">
+          <option v-for="option in unknownBehaviorOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+
+        <div class="mt-4 rounded-xl border border-zinc-200 bg-zinc-50 p-4 dark:border-zinc-800 dark:bg-zinc-900/70">
+          <p class="text-[12px] font-medium text-zinc-800 dark:text-zinc-200">Aktuelles Netzwerk</p>
+          <p class="mt-1 text-[12px] text-zinc-600 dark:text-zinc-400" data-testid="current-network-label">{{ currentNetworkLabel }}</p>
+          <p v-if="networkStatus?.ssidRedacted" class="mt-2 text-[11px] leading-5 text-amber-700 dark:text-amber-400" data-testid="ssid-redacted-hint">
+            macOS verbirgt die SSID ohne Ortungsdienste-Berechtigung. Das aktuelle Netzwerk kann daher nicht automatisch hinzugefügt werden.
+          </p>
+          <div class="mt-3 flex flex-wrap items-center gap-2">
+            <select v-model="newAllowedOnAdd" class="field min-h-8 w-auto text-[12px]" aria-label="Regeltyp">
+              <option :value="true">Erlaubt</option>
+              <option :value="false">Blockiert</option>
+            </select>
+            <button type="button" class="button-secondary" :disabled="!canAddCurrentNetwork || networkBusy" data-testid="add-current-network" @click="addCurrentNetwork">
+              <Plus :size="14" /> Aktuelles Netzwerk hinzufügen
+            </button>
+          </div>
+        </div>
+
+        <ul v-if="knownNetworks.length > 0" role="list" class="mt-4 divide-y divide-zinc-100 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800" data-testid="known-networks-list">
+          <li v-for="rule in knownNetworks" :key="rule.id" class="flex items-center gap-3 px-3 py-2.5">
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-[12px] font-medium text-zinc-800 dark:text-zinc-200">{{ rule.name }}</p>
+              <p class="mt-0.5 truncate text-[11px] text-zinc-500">{{ [rule.ssid, rule.interfaceName].filter(Boolean).join(' · ') || 'Kein Netzwerk-Identifier' }}{{ rule.isHotspot ? ' · Hotspot' : '' }}</p>
+            </div>
+            <button type="button" class="min-h-7 shrink-0 rounded-md px-2.5 text-[11px] font-medium" :class="rule.allowed ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950 dark:text-rose-300'" :disabled="networkBusy" :aria-pressed="rule.allowed" data-testid="toggle-network-rule" @click="toggleNetworkRule(rule)">
+              {{ rule.allowed ? 'Erlaubt' : 'Blockiert' }}
+            </button>
+            <button type="button" class="button-ghost min-h-7 shrink-0 px-2 text-rose-600 dark:text-rose-400" :disabled="networkBusy" :aria-label="`${rule.name} löschen`" data-testid="delete-network-rule" @click="removeNetworkRule(rule)">
+              <Trash2 :size="13" />
+            </button>
+          </li>
+        </ul>
+        <p v-else class="mt-4 text-[11px] text-zinc-500" data-testid="known-networks-empty">Noch keine bekannten Netzwerke gespeichert.</p>
       </section>
 
       <section class="border-t border-zinc-100 pt-5 dark:border-zinc-800" aria-labelledby="settings-appearance">
