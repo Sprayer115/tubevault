@@ -96,4 +96,31 @@ describe('DownloadModal', () => {
     expect(vi.mocked(api.startDownload).mock.calls[0]![0].formatSelector).toBe('137+140')
     wrapper.unmount()
   })
+
+  it('offers deferred queueing when probing fails offline', async () => {
+    vi.mocked(api.probeUrl).mockRejectedValue(new Error('Network unreachable'))
+    const wrapper = mount(DownloadModal, {
+      props: { initialUrl: 'https://www.youtube.com/watch?v=abc123' },
+      attachTo: document.body,
+    })
+    await wrapper.get('[data-testid="probe-url"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Video-Infos konnten nicht geladen werden')
+    await wrapper.get('[data-testid="defer-download"]').trigger('click')
+    await flushPromises()
+
+    expect(api.startDownload).toHaveBeenCalledTimes(1)
+    const request = vi.mocked(api.startDownload).mock.calls[0]![0] as StartDownloadRequest
+    expect(request).toMatchObject({
+      url: 'https://www.youtube.com/watch?v=abc123',
+      youtubeId: null,
+      title: null,
+      allowDeferredProbe: true,
+      mediaType: 'video',
+    })
+    expect(wrapper.emitted('started')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
 })

@@ -9,11 +9,13 @@ import {
   LoaderCircle,
   Pause,
   Play,
+  PlayCircle,
   RotateCcw,
   Trash2,
+  WifiOff,
 } from 'lucide-vue-next'
 import { api } from '../api/client'
-import type { DownloadJob, DownloadStatus } from '../types/tubevault'
+import type { DownloadJob, DownloadStatus, PauseReason } from '../types/tubevault'
 import { useTubeVault } from '../composables/useTubeVault'
 import { formatBytes, formatEta, formatPercent, formatSpeed } from '../composables/useFormatters'
 
@@ -32,6 +34,40 @@ const statusLabels: Record<DownloadStatus, string> = {
   cancelled: 'Abgebrochen',
 }
 const hasFinished = computed(() => vault.downloads.value.some((job) => ['completed', 'cancelled'].includes(job.status)))
+const hasResumable = computed(() => vault.downloads.value.some((job) => ['paused', 'failed'].includes(job.status)))
+const resumingAll = ref(false)
+const networkStatus = computed(() => vault.networkStatus.value)
+const networkBanner = computed(() => {
+  const status = networkStatus.value
+  if (!status) return null
+  const hasNetworkPaused = vault.downloads.value.some((job) => job.status === 'paused' && (job.pauseReason === 'networkBlocked' || job.pauseReason === 'offline'))
+  if (!hasNetworkPaused && status.downloadsAllowed) return null
+  if (!status.isOnline) return 'Offline – Downloads warten auf eine Netzwerkverbindung.'
+  if (!status.downloadsAllowed) {
+    const name = status.ssid ?? status.interfaceName ?? 'aktuelles Netzwerk'
+    return `Wartet auf erlaubtes Netzwerk (${name}). ${status.blockReason ?? ''}`.trim()
+  }
+  if (hasNetworkPaused) {
+    const name = status.ssid ?? status.interfaceName ?? 'aktuelles Netzwerk'
+    return `Wartet auf erlaubtes Netzwerk (${name}).`
+  }
+  return null
+})
+
+const pauseReasonLabels: Record<PauseReason, string> = {
+  manual: 'Manuell pausiert',
+  networkBlocked: 'Wartet auf erlaubtes Netzwerk',
+  offline: 'Offline pausiert',
+  errorBackoff: 'Nächster Versuch folgt…',
+}
+
+function pauseReasonText(job: DownloadJob): string | null {
+  if (job.pauseReason === 'errorBackoff' && job.nextRetryAt) {
+    const date = new Date(job.nextRetryAt)
+    return `Nächster Versuch um ${date.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })}`
+  }
+  return job.pauseReason ? pauseReasonLabels[job.pauseReason] : null
+}
 
 function safeThumbnail(url: string | null): string | null {
   if (!url) return null
@@ -46,7 +82,7 @@ function statusClass(status: DownloadStatus): string {
   return 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300'
 }
 
-async function run(job: DownloadJob, action: 'pause' | 'resume' | 'retry' | 'cancel'): Promise<void> {
+async function run(job: DownloadJob, action: 'pause' | 'resume' | 'retry' | 'cancel' | 'override'): Promise<void> {
   busyId.value = job.id
   try {
     if (action === 'cancel') await api.cancelDownload(job.id)
@@ -55,7 +91,9 @@ async function run(job: DownloadJob, action: 'pause' | 'resume' | 'retry' | 'can
         ? await api.pauseDownload(job.id)
         : action === 'resume'
           ? await api.resumeDownload(job.id)
-          : await api.retryDownload(job.id)
+          : action === 'override'
+            ? await api.overrideDownloadNetwork(job.id)
+            : await api.retryDownload(job.id)
       const index = vault.downloads.value.findIndex((item) => item.id === job.id)
       if (index >= 0) vault.downloads.value[index] = updated
     }
@@ -64,6 +102,18 @@ async function run(job: DownloadJob, action: 'pause' | 'resume' | 'retry' | 'can
     vault.notify(`Aktion fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`)
   } finally {
     busyId.value = null
+  }
+}
+
+async function resumeAll(): Promise<void> {
+  resumingAll.value = true
+  try {
+    await api.resumeAllDownloads()
+    await vault.refreshDownloads()
+  } catch (error) {
+    vault.notify(`Downloads konnten nicht fortgesetzt werden: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    resumingAll.value = false
   }
 }
 
@@ -87,12 +137,22 @@ async function clearFinished(): Promise<void> {
         <h1 id="downloads-heading" class="text-[22px] font-semibold tracking-[-0.025em] text-zinc-950 dark:text-zinc-50">Downloads</h1>
         <p class="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">{{ vault.activeDownloads.value.length }} aktiv · {{ vault.downloads.value.length }} gesamt</p>
       </div>
-      <button type="button" class="button-secondary" :disabled="!hasFinished || clearing" @click="clearFinished">
-        <Trash2 :size="14" aria-hidden="true" /> {{ clearing ? 'Wird geleert…' : 'Fertige leeren' }}
-      </button>
+      <div class="flex items-center gap-2">
+        <button v-if="hasResumable" type="button" class="button-primary" :disabled="resumingAll" data-testid="resume-all-downloads" @click="resumeAll">
+          <PlayCircle :size="14" aria-hidden="true" /> {{ resumingAll ? 'Wird fortgesetzt…' : 'Alle fortsetzen' }}
+        </button>
+        <button type="button" class="button-secondary" :disabled="!hasFinished || clearing" @click="clearFinished">
+          <Trash2 :size="14" aria-hidden="true" /> {{ clearing ? 'Wird geleert…' : 'Fertige leeren' }}
+        </button>
+      </div>
     </header>
 
     <div class="scrollbar-subtle min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-7">
+      <div v-if="networkBanner" class="mx-auto mb-4 flex max-w-5xl items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] leading-5 text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200" role="status" data-testid="network-banner">
+        <WifiOff :size="16" class="mt-0.5 shrink-0" aria-hidden="true" />
+        <span>{{ networkBanner }}</span>
+      </div>
+
       <div v-if="vault.downloads.value.length === 0" class="flex min-h-[380px] items-center justify-center text-center">
         <div class="max-w-sm">
           <span class="mx-auto flex size-12 items-center justify-center rounded-2xl bg-zinc-100 text-zinc-500 dark:bg-zinc-900 dark:text-zinc-400"><Download :size="22" aria-hidden="true" /></span>
@@ -135,11 +195,14 @@ async function clearFinished(): Promise<void> {
                 <span v-if="['downloading', 'processing'].includes(job.status)">{{ formatEta(job.etaSec) }}</span>
               </div>
 
+              <p v-if="pauseReasonText(job)" class="mt-2 text-[11px] leading-5 text-amber-700 dark:text-amber-400" data-testid="pause-reason">{{ pauseReasonText(job) }}</p>
+
               <p v-if="job.errorMessage" class="mt-2 text-[11px] leading-5 text-rose-600 dark:text-rose-400" role="alert">{{ job.errorMessage }}</p>
 
               <div class="mt-3 flex flex-wrap items-center gap-1.5">
                 <button v-if="['queued', 'probing', 'downloading', 'processing'].includes(job.status)" type="button" class="button-secondary min-h-7 px-2.5 text-[11px]" :disabled="busyId === job.id" @click="run(job, 'pause')"><Pause :size="12" /> Pausieren</button>
-                <button v-if="job.status === 'paused'" type="button" class="button-primary min-h-7 px-2.5 text-[11px]" :disabled="busyId === job.id" @click="run(job, 'resume')"><Play :size="12" /> Fortsetzen</button>
+                <button v-if="job.status === 'paused' && job.pauseReason !== 'networkBlocked' && job.pauseReason !== 'offline'" type="button" class="button-primary min-h-7 px-2.5 text-[11px]" :disabled="busyId === job.id" @click="run(job, 'resume')"><Play :size="12" /> Fortsetzen</button>
+                <button v-if="job.status === 'paused' && (job.pauseReason === 'networkBlocked' || job.pauseReason === 'offline')" type="button" class="button-primary min-h-7 px-2.5 text-[11px]" :disabled="busyId === job.id" data-testid="override-network" @click="run(job, 'override')"><Play :size="12" /> Trotzdem jetzt laden</button>
                 <button v-if="['failed', 'cancelled'].includes(job.status)" type="button" class="button-primary min-h-7 px-2.5 text-[11px]" :disabled="busyId === job.id" @click="run(job, 'retry')"><RotateCcw :size="12" /> Neu versuchen</button>
                 <button v-if="job.status === 'completed' && job.videoId" type="button" class="button-primary min-h-7 px-2.5 text-[11px]" @click="emit('play', job.videoId)"><Play :size="12" fill="currentColor" /> Fertiges Video abspielen</button>
                 <button v-if="job.status !== 'completed'" type="button" class="button-ghost min-h-7 px-2.5 text-[11px] text-rose-600 hover:text-rose-700 dark:text-rose-400" :disabled="busyId === job.id" @click="run(job, 'cancel')"><Ban :size="12" /> Abbrechen & löschen</button>

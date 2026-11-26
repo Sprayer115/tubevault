@@ -422,6 +422,8 @@ mod tests {
                 &settings.library_dir,
             ))),
             event_tx: events,
+            network_status: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            network_probe: Arc::new(|| Box::pin(async { crate::network::DetectedNetwork::online() })),
             server_handle: tokio::sync::Mutex::new(None).into(),
         };
         runtime.db.save_settings(&settings).unwrap();

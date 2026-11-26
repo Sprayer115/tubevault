@@ -84,6 +84,9 @@ pub fn run() {
                         CoreEvent::LibraryChanged => {
                             let _ = app_events.emit_to(target.clone(), "library-changed", ());
                         }
+                        CoreEvent::NetworkStatusChanged(payload) => {
+                            let _ = app_events.emit_to(target.clone(), "network-status-changed", payload);
+                        }
                     }
                 }
             });
@@ -139,6 +142,12 @@ pub fn run() {
             commands::online_go_forward,
             commands::online_reload,
             commands::online_sync_firefox_cookies,
+            commands::get_network_status,
+            commands::list_known_networks,
+            commands::upsert_known_network,
+            commands::delete_known_network,
+            commands::override_download_network,
+            commands::resume_all_downloads,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TubeVault");

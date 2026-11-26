@@ -437,6 +437,8 @@ mod tests {
             ytdlp_path: "yt-dlp".into(),
             ffmpeg_path: "ffmpeg".into(),
             ffprobe_path: "ffprobe".into(),
+            network_policy_mode: crate::models::NetworkPolicyMode::AllowAll,
+            unknown_network_behavior: crate::models::UnknownNetworkBehavior::Pause,
         }
     }
 }

@@ -12,7 +12,7 @@ use crate::models::*;
 use crate::paths::{app_db_path, resolve_video_path};
 
 const VIDEO_COLUMNS: &str = "id, youtube_id, source_url, title, channel, description, duration_sec, file_path, is_managed_file, file_size_bytes, width, height, fps, video_codec, audio_codec, media_type, quality_label, thumbnail_path, chapters_json, watch_position_sec, watched, origin, created_at, last_watched_at";
-const DOWNLOAD_COLUMNS: &str = "id, url, youtube_id, title, channel, local_thumbnail_path, thumbnail_url, format_selector, quality_label, media_type, keep_original_codec, include_sponsorblock, needs_transcode, temp_dir, status, progress_pct, speed_bytes_per_sec, eta_sec, downloaded_bytes, total_bytes, error_message, video_id, chapters_json, collection_ids_json, created_at, updated_at";
+const DOWNLOAD_COLUMNS: &str = "id, url, youtube_id, title, channel, local_thumbnail_path, thumbnail_url, format_selector, quality_label, media_type, keep_original_codec, include_sponsorblock, needs_transcode, temp_dir, status, progress_pct, speed_bytes_per_sec, eta_sec, downloaded_bytes, total_bytes, error_message, video_id, chapters_json, collection_ids_json, pause_reason, manual_override, retry_count, next_retry_at, created_at, updated_at";
 
 #[derive(Clone)]
 pub struct Db {
@@ -85,6 +85,20 @@ impl Db {
                 video_id TEXT,
                 chapters_json TEXT NOT NULL DEFAULT '[]',
                 collection_ids_json TEXT NOT NULL DEFAULT '[]',
+                pause_reason TEXT,
+                manual_override INTEGER NOT NULL DEFAULT 0,
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS known_networks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                ssid TEXT,
+                interface_name TEXT,
+                is_hotspot INTEGER NOT NULL DEFAULT 0,
+                allowed INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -105,16 +119,23 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_videos_youtube_id ON videos(youtube_id);
             CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status);",
         )?;
-        let has_chapters_col: bool = connection
+        let download_columns: HashSet<String> = connection
             .prepare("PRAGMA table_info(downloads)")?
             .query_map([], |row| row.get::<_, String>(1))?
-            .filter_map(Result::ok)
-            .any(|name| name == "chapters_json");
-        if !has_chapters_col {
-            connection.execute(
-                "ALTER TABLE downloads ADD COLUMN chapters_json TEXT NOT NULL DEFAULT '[]'",
-                [],
-            )?;
+            .collect::<Result<_, _>>()?;
+        for (name, declaration) in [
+            ("chapters_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("pause_reason", "TEXT"),
+            ("manual_override", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("next_retry_at", "TEXT"),
+        ] {
+            if !download_columns.contains(name) {
+                connection.execute(
+                    &format!("ALTER TABLE downloads ADD COLUMN {} {}", name, declaration),
+                    [],
+                )?;
+            }
         }
         let db = Self {
             connection: Arc::new(Mutex::new(connection)),
@@ -172,6 +193,8 @@ impl Db {
             ytdlp_path: value("ytdlp_path").unwrap_or(&defaults.ytdlp_path).into(),
             ffmpeg_path: value("ffmpeg_path").unwrap_or(&defaults.ffmpeg_path).into(),
             ffprobe_path: value("ffprobe_path").unwrap_or(&defaults.ffprobe_path).into(),
+            network_policy_mode: decode_setting(value("network_policy_mode"), defaults.network_policy_mode, "networkPolicyMode")?,
+            unknown_network_behavior: decode_setting(value("unknown_network_behavior"), defaults.unknown_network_behavior, "unknownNetworkBehavior")?,
         })
     }
 
@@ -444,8 +467,9 @@ impl Db {
              thumbnail_url, format_selector, quality_label, media_type, keep_original_codec,
              include_sponsorblock, needs_transcode, temp_dir, status, progress_pct,
              speed_bytes_per_sec, eta_sec, downloaded_bytes, total_bytes, error_message, video_id,
-             chapters_json, collection_ids_json, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+             chapters_json, collection_ids_json, pause_reason, manual_override, retry_count,
+             next_retry_at, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
             params![
                 job.id, job.url, job.youtube_id, job.title, job.channel, job.local_thumbnail_path,
                 job.thumbnail_url, job.format_selector, job.quality_label, enum_string(job.media_type)?,
@@ -453,7 +477,8 @@ impl Db {
                 enum_string(job.status)?, job.progress_pct, job.speed_bytes_per_sec, job.eta_sec,
                 u64_to_i64(job.downloaded_bytes), job.total_bytes, job.error_message, job.video_id,
                 serde_json::to_string(&job.chapters)?, serde_json::to_string(&job.collection_ids)?,
-                job.created_at, job.updated_at
+                job.pause_reason.map(enum_string).transpose()?, job.manual_override,
+                job.retry_count, job.next_retry_at, job.created_at, job.updated_at
             ],
         )?;
         Ok(())
@@ -543,6 +568,128 @@ impl Db {
         Ok(downloads)
     }
 
+    pub fn update_download_pause(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        pause_reason: Option<PauseReason>,
+        error_message: Option<&str>,
+    ) -> CoreResult<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE downloads SET status=?2, pause_reason=?3, error_message=?4, updated_at=?5 WHERE id=?1",
+            params![id, enum_string(status)?, pause_reason.map(enum_string).transpose()?, error_message, now()],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("Download {}", id)));
+        }
+        Ok(())
+    }
+
+    pub fn update_download_pause_reason(
+        &self,
+        id: &str,
+        pause_reason: Option<PauseReason>,
+    ) -> CoreResult<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE downloads SET pause_reason=?2, updated_at=?3 WHERE id=?1",
+            params![id, pause_reason.map(enum_string).transpose()?, now()],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("Download {}", id)));
+        }
+        Ok(())
+    }
+
+    pub fn update_download_manual_override(&self, id: &str, manual_override: bool) -> CoreResult<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE downloads SET manual_override=?2, updated_at=?3 WHERE id=?1",
+            params![id, manual_override, now()],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("Download {}", id)));
+        }
+        Ok(())
+    }
+
+    pub fn update_download_retry(
+        &self,
+        id: &str,
+        retry_count: u32,
+        next_retry_at: Option<&str>,
+    ) -> CoreResult<()> {
+        let changed = self.lock()?.execute(
+            "UPDATE downloads SET retry_count=?2, next_retry_at=?3, updated_at=?4 WHERE id=?1",
+            params![id, retry_count, next_retry_at, now()],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("Download {}", id)));
+        }
+        Ok(())
+    }
+
+    pub fn list_known_networks(&self) -> CoreResult<Vec<KnownNetworkRule>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT id, name, ssid, interface_name, is_hotspot, allowed, created_at, updated_at
+             FROM known_networks ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rules = statement
+            .query_map([], known_network_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rules)
+    }
+
+    pub fn upsert_known_network(&self, rule: &KnownNetworkRule) -> CoreResult<KnownNetworkRule> {
+        if rule.name.trim().is_empty() {
+            return Err(CoreError::InvalidInput("Netzwerkname darf nicht leer sein".into()));
+        }
+        let connection = self.lock()?;
+        let id = if rule.id.trim().is_empty() {
+            Uuid::new_v4().to_string()
+        } else {
+            rule.id.clone()
+        };
+        let created_at = connection
+            .query_row(
+                "SELECT created_at FROM known_networks WHERE id=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| {
+                if rule.created_at.is_empty() { now() } else { rule.created_at.clone() }
+            });
+        let updated_at = if rule.updated_at.is_empty() { now() } else { rule.updated_at.clone() };
+        connection.execute(
+            "INSERT INTO known_networks
+             (id, name, ssid, interface_name, is_hotspot, allowed, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, ssid=excluded.ssid,
+             interface_name=excluded.interface_name, is_hotspot=excluded.is_hotspot,
+             allowed=excluded.allowed, updated_at=excluded.updated_at",
+            params![
+                id, rule.name.trim(), rule.ssid, rule.interface_name, rule.is_hotspot,
+                rule.allowed, created_at, updated_at
+            ],
+        )?;
+        connection
+            .query_row(
+                "SELECT id, name, ssid, interface_name, is_hotspot, allowed, created_at, updated_at
+                 FROM known_networks WHERE id=?1",
+                [&id],
+                known_network_from_row,
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn delete_known_network(&self, id: &str) -> CoreResult<()> {
+        let changed = self.lock()?.execute("DELETE FROM known_networks WHERE id=?1", [id])?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("Bekanntes Netzwerk {}", id)));
+        }
+        Ok(())
+    }
+
     pub fn get_disk_usage(&self, library_dir: &Path, thumbnails_dir: &Path) -> CoreResult<DiskUsage> {
         let connection = self.lock()?;
         let (managed_bytes, linked_bytes, total_videos, watched_bytes): (i64, i64, i64, i64) = connection.query_row(
@@ -593,6 +740,8 @@ pub fn default_settings() -> Settings {
         ytdlp_path: binary_fallback("/opt/homebrew/bin/yt-dlp", "yt-dlp"),
         ffmpeg_path: binary_fallback("/opt/homebrew/bin/ffmpeg", "ffmpeg"),
         ffprobe_path: binary_fallback("/opt/homebrew/bin/ffprobe", "ffprobe"),
+        network_policy_mode: NetworkPolicyMode::AllowAll,
+        unknown_network_behavior: UnknownNetworkBehavior::Pause,
     }
 }
 
@@ -621,6 +770,8 @@ fn settings_values(settings: &Settings) -> Vec<(&'static str, String)> {
         ("ytdlp_path", settings.ytdlp_path.clone()),
         ("ffmpeg_path", settings.ffmpeg_path.clone()),
         ("ffprobe_path", settings.ffprobe_path.clone()),
+        ("network_policy_mode", serde_json::to_string(&settings.network_policy_mode).unwrap_or_else(|_| "\"allowAll\"".into())),
+        ("unknown_network_behavior", serde_json::to_string(&settings.unknown_network_behavior).unwrap_or_else(|_| "\"pause\"".into())),
     ]
 }
 
@@ -792,6 +943,19 @@ fn set_video_collections_with_connection(
     Ok(())
 }
 
+fn known_network_from_row(row: &Row<'_>) -> rusqlite::Result<KnownNetworkRule> {
+    Ok(KnownNetworkRule {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        ssid: row.get("ssid")?,
+        interface_name: row.get("interface_name")?,
+        is_hotspot: row.get("is_hotspot")?,
+        allowed: row.get("allowed")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
 fn download_from_row(row: &Row<'_>, base_url: &str, token: &str) -> rusqlite::Result<DownloadJob> {
     let local_thumbnail_path: Option<String> = row.get("local_thumbnail_path")?;
     let chapters_json: String = row.get("chapters_json")?;
@@ -826,6 +990,12 @@ fn download_from_row(row: &Row<'_>, base_url: &str, token: &str) -> rusqlite::Re
         collection_ids: serde_json::from_str(&collection_ids_json).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(23, rusqlite::types::Type::Text, Box::new(error))
         })?,
+        pause_reason: row.get::<_, Option<String>>("pause_reason")?
+            .map(|value| decode_enum(value, "pause_reason"))
+            .transpose()?,
+        manual_override: row.get("manual_override")?,
+        retry_count: row.get::<_, i64>("retry_count")?.max(0) as u32,
+        next_retry_at: row.get("next_retry_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -1001,7 +1171,9 @@ mod tests {
             media_type: MediaType::Video, keep_original_codec: false, include_sponsorblock: true,
             needs_transcode: false, temp_dir: "/tmp/job".into(), status: DownloadStatus::Queued,
             progress_pct: 0.0, speed_bytes_per_sec: None, eta_sec: None, downloaded_bytes: 0, total_bytes: None,
-            error_message: None, video_id: None, chapters: vec![], collection_ids: vec![], created_at: now(), updated_at: now(),
+            error_message: None, video_id: None, chapters: vec![], collection_ids: vec![],
+            pause_reason: None, manual_override: false, retry_count: 0, next_retry_at: None,
+            created_at: now(), updated_at: now(),
         };
         db.insert_download(&job).unwrap();
         let stored = db.get_download("job", "http://localhost", "token").unwrap();
