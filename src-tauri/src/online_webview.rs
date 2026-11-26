@@ -56,6 +56,14 @@ impl Default for OnlineWebviewState {
     }
 }
 
+/// The main webview insets its HTML below the title bar; the native YouTube webview does not.
+/// All DOM-measured Y coordinates therefore need this offset added.
+fn top_inset(app: &AppHandle) -> f64 {
+    app.get_webview(MAIN_WEBVIEW_LABEL)
+        .map(|main| macos_cookies::top_inset(&main))
+        .unwrap_or(0.0)
+}
+
 pub fn ensure_youtube_webview(
     app: &AppHandle,
     _core: &Arc<TubeVaultCore>,
@@ -88,7 +96,7 @@ pub fn ensure_youtube_webview(
     let wv = window
         .add_child(
             builder,
-            LogicalPosition::new(b.x.max(0.0), b.y.max(0.0)),
+            LogicalPosition::new(b.x.max(0.0), b.y.max(0.0) + top_inset(app)),
             LogicalSize::new(b.width.max(100.0), b.height.max(100.0)),
         )
         .map_err(|e| format!("YouTube-WebView konnte nicht erstellt werden: {e}"))?;
@@ -105,7 +113,7 @@ pub fn set_bounds(app: &AppHandle, state: &OnlineWebviewState, bounds: WebviewBo
         *guard = bounds.clone();
     }
     if let Some(wv) = app.get_webview(YOUTUBE_WEBVIEW_LABEL) {
-        wv.set_position(LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)))
+        wv.set_position(LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0) + top_inset(app)))
             .map_err(|e| e.to_string())?;
         wv.set_size(LogicalSize::new(
             bounds.width.max(1.0),
@@ -146,7 +154,7 @@ pub async fn set_visible(
         });
 
     let was_visible = state.visible.swap(true, Ordering::SeqCst);
-    let _ = wv.set_position(LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0)));
+    let _ = wv.set_position(LogicalPosition::new(bounds.x.max(0.0), bounds.y.max(0.0) + top_inset(app)));
     let _ = wv.set_size(LogicalSize::new(bounds.width.max(1.0), bounds.height.max(1.0)));
     wv.show().map_err(|e| e.to_string())?;
 

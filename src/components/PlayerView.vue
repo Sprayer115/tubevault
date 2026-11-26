@@ -16,12 +16,14 @@ import {
   RefreshCw,
   Volume2,
   VolumeX,
+  X,
+  LoaderCircle,
 } from 'lucide-vue-next'
 import { api } from '../api/client'
 import { useTubeVault } from '../composables/useTubeVault'
 import type { Chapter, Video } from '../types/tubevault'
 import { formatDuration } from '../composables/useFormatters'
-import { clampTime, shouldIgnorePlayerShortcut } from '../utils/player'
+import { clampTime, HUD_IDLE_MS, shouldHideHud, shouldIgnorePlayerShortcut } from '../utils/player'
 import MiniPlayer from './MiniPlayer.vue'
 
 const props = withDefaults(defineProps<{
@@ -48,16 +50,34 @@ const volume = ref(1)
 const muted = ref(false)
 const playbackRate = ref(1)
 const mediaError = ref(false)
+const optimizing = ref(false)
+const optimizePct = computed(() => Math.round(vault.optimizeProgress.value[props.video.id] ?? 0))
 const chaptersOpen = ref(false)
 const hoveredChapter = ref<Chapter | null>(null)
 const hoverPosition = ref(0)
 const hoverTime = ref(0)
+const isFullscreen = ref(false)
+const hudIdle = ref(false)
+const hudFocused = ref(false)
+let hudTimer: ReturnType<typeof setTimeout> | null = null
 let lastProgressSave = 0
 let saving = false
 let pendingSave = false
 let playerClosed = false
 let hasUserSeeked = false
 let activeSavePromise: Promise<void> | null = null
+
+const hudHidden = computed(() => !props.mini && shouldHideHud({
+  fullscreen: isFullscreen.value,
+  playing: isPlaying.value,
+  chaptersOpen: chaptersOpen.value,
+  focusInside: hudFocused.value,
+  idle: hudIdle.value,
+}))
+
+const hudClass = computed(() => hudHidden.value
+  ? 'pointer-events-none opacity-0 transition-opacity duration-300 motion-reduce:transition-none'
+  : 'opacity-100 transition-opacity duration-150 motion-reduce:transition-none')
 
 const speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 const progressPercent = computed(() => duration.value > 0 ? Math.min(100, (currentTime.value / duration.value) * 100) : 0)
@@ -136,6 +156,7 @@ async function saveProgress(force = false): Promise<void> {
 function onLoadedMetadata(): void {
   const mediaElement = element()
   if (!mediaElement) return
+  if (props.video.mediaType === 'video' && (props.video.width ?? 0) > 0 && mediaElement.readyState >= 1 && (mediaElement as HTMLVideoElement).videoWidth === 0) mediaError.value = true
   if (Number.isFinite(mediaElement.duration) && mediaElement.duration > 0) duration.value = mediaElement.duration
   if (props.video.watchPositionSec > 0 && props.video.watchPositionSec < duration.value - 1) {
     mediaElement.currentTime = props.video.watchPositionSec
@@ -195,6 +216,39 @@ function onScrub(event: Event): void {
   seekTo(Number((event.target as HTMLInputElement).value))
 }
 
+function clearHudTimer(): void {
+  if (hudTimer !== null) {
+    clearTimeout(hudTimer)
+    hudTimer = null
+  }
+}
+
+function wakeHud(): void {
+  hudIdle.value = false
+  clearHudTimer()
+  if (isFullscreen.value && isPlaying.value && !chaptersOpen.value && !hudFocused.value) {
+    hudTimer = setTimeout(() => {
+      hudTimer = null
+      hudIdle.value = true
+    }, HUD_IDLE_MS)
+  }
+}
+
+function syncFullscreen(): void {
+  const fs = document.fullscreenElement
+  isFullscreen.value = !!fs && !!stage.value && (fs === stage.value || stage.value.contains(fs))
+}
+
+function onHudFocusIn(): void {
+  hudFocused.value = true
+}
+
+function onHudFocusOut(event: FocusEvent): void {
+  const next = event.relatedTarget
+  if (next instanceof Node && (event.currentTarget as HTMLElement).contains(next)) return
+  hudFocused.value = false
+}
+
 async function toggleFullscreen(): Promise<void> {
   const target = stage.value
   if (!target) return
@@ -238,12 +292,20 @@ async function external(): Promise<void> {
 }
 
 async function optimize(): Promise<void> {
+  if (optimizing.value) return
+  optimizing.value = true
+  vault.optimizeProgress.value = { ...vault.optimizeProgress.value, [props.video.id]: 0 }
   try {
     const updated = await api.optimizeVideoToMp4(props.video.id)
     emit('progress', updated)
-    vault.notify('MP4-Optimierung abgeschlossen. Öffne das Video erneut für die optimierte Datei.')
+    mediaError.value = false
+    vault.notify('MP4-Optimierung abgeschlossen. Das Video wird neu geladen.')
   } catch (error) {
     vault.notify(`Optimierung fehlgeschlagen: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    optimizing.value = false
+    const { [props.video.id]: _done, ...rest } = vault.optimizeProgress.value
+    vault.optimizeProgress.value = rest
   }
 }
 
@@ -321,8 +383,13 @@ watch(chaptersOpen, async (open, wasOpen) => {
   else chaptersBtn.value?.focus()
 })
 
+watch([isFullscreen, isPlaying, chaptersOpen, hudFocused], wakeHud)
+
 onMounted(async () => {
   document.addEventListener('keydown', handleShortcut)
+  document.addEventListener('keydown', wakeHud)
+  document.addEventListener('fullscreenchange', syncFullscreen)
+  syncFullscreen()
   await nextTick()
   if (!props.mini) stage.value?.focus()
   const mediaElement = element()
@@ -346,6 +413,9 @@ onBeforeUnmount(() => {
   playerClosed = true
   pendingSave = false
   document.removeEventListener('keydown', handleShortcut)
+  document.removeEventListener('keydown', wakeHud)
+  document.removeEventListener('fullscreenchange', syncFullscreen)
+  clearHudTimer()
   element()?.pause()
   void exitFullscreenIfNeeded()
 })
@@ -355,10 +425,14 @@ onBeforeUnmount(() => {
   <div
     ref="stage"
     tabindex="-1"
-    :class="mini ? 'pointer-events-none fixed bottom-20 right-0 -z-10 size-px overflow-hidden opacity-0' : 'fixed inset-0 z-40 flex flex-col bg-zinc-950 text-zinc-100 outline-none'"
+    :class="mini ? 'pointer-events-none fixed bottom-20 right-0 -z-10 size-px overflow-hidden opacity-0' : ['fixed inset-0 z-40 flex flex-col bg-zinc-950 text-zinc-100 outline-none', hudHidden ? 'cursor-none' : '']"
+    :data-hud-hidden="hudHidden ? 'true' : 'false'"
     data-testid="player-stage"
+    @mousemove="wakeHud"
+    @pointerdown="wakeHud"
+    @touchstart.passive="wakeHud"
   >
-    <header v-if="!mini" class="relative z-20 flex shrink-0 items-center gap-3 border-b border-white/10 bg-zinc-950 px-4 py-3">
+    <header v-if="!mini" :class="[hudClass, isFullscreen ? 'absolute inset-x-0 top-0 bg-gradient-to-b from-zinc-950/90 to-transparent' : 'relative bg-zinc-950', 'z-20 flex shrink-0 items-center gap-3 border-b border-white/10 px-4 py-3']" data-testid="player-header" @focusin="onHudFocusIn" @focusout="onHudFocusOut">
       <button type="button" class="icon-button text-zinc-300 hover:bg-white/10 hover:text-white dark:text-zinc-300 dark:hover:bg-white/10" aria-label="Zurück zur Mediathek" @click="minimize"><ArrowLeft :size="19" /></button>
       <div class="min-w-0 flex-1">
         <h1 class="truncate text-[14px] font-medium text-zinc-100">{{ video.title }}</h1>
@@ -379,6 +453,7 @@ onBeforeUnmount(() => {
       <video
         v-if="video.mediaType === 'video'"
         ref="media"
+        :key="`v-${video.filePath}`"
         class="size-full bg-black object-contain"
         :src="video.streamUrl"
         :poster="video.thumbnailUrl ?? undefined"
@@ -395,6 +470,7 @@ onBeforeUnmount(() => {
       <audio
         v-else
         ref="media"
+        :key="`a-${video.filePath}`"
         :src="video.streamUrl"
         preload="metadata"
         data-testid="player-media"
@@ -409,14 +485,21 @@ onBeforeUnmount(() => {
       <div v-if="mediaError" class="absolute inset-x-4 top-4 z-30 mx-auto max-w-2xl rounded-xl border border-amber-500/30 bg-zinc-900/95 p-4 shadow-xl sm:inset-x-8" role="alert">
         <div class="flex items-start gap-3">
           <AlertTriangle :size="20" class="mt-0.5 shrink-0 text-amber-400" />
-          <div>
+          <div class="min-w-0 flex-1">
             <h2 class="text-[14px] font-semibold">Dieses Format kann WKWebView nicht zuverlässig abspielen</h2>
-            <p class="mt-1.5 text-[12px] leading-5 text-zinc-400">VP9, AV1 oder Opus können zu schwarzem Bild, fehlendem Ton oder fehlerhaftem Seeking führen. Öffne die Originaldatei extern oder optimiere sie als MP4.</p>
+            <p class="mt-1.5 text-[12px] leading-5 text-zinc-400">AV1 (auf Macs ohne AV1-Decoder), MKV/WebM-Container oder Opus-Ton können zu schwarzem Bild, fehlendem Ton oder fehlerhaftem Seeking führen. Öffne die Originaldatei extern oder optimiere sie als MP4 (bei passendem Video-Codec dauert das nur Sekunden).</p>
             <div class="mt-3 flex flex-wrap gap-2">
               <button type="button" class="button-secondary border-white/15 bg-white/10 text-white hover:bg-white/20 dark:border-white/15 dark:bg-white/10 dark:text-white" @click="external"><ExternalLink :size="13" /> In externem Player öffnen</button>
-              <button type="button" class="button-primary" @click="optimize"><RefreshCw :size="13" /> Als MP4 optimieren</button>
+              <button type="button" class="button-primary" @click="optimize" :disabled="optimizing"><LoaderCircle v-if="optimizing" :size="13" class="animate-spin" /><RefreshCw v-else :size="13" /> {{ optimizing ? `Optimiere … ${optimizePct} %` : 'Als MP4 optimieren' }}</button>
+            </div>
+            <div v-if="optimizing" class="mt-3" role="status">
+              <div class="h-1.5 overflow-hidden rounded-full bg-white/10" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="optimizePct" aria-label="MP4-Optimierung">
+                <div class="h-full rounded-full bg-emerald-400 transition-[width] duration-300" :style="{ width: `${optimizePct}%` }" />
+              </div>
+              <p class="mt-1.5 text-[11px] text-zinc-400">{{ optimizePct }} % — die Datei wird umgewandelt, bitte warten.</p>
             </div>
           </div>
+          <button type="button" class="shrink-0 rounded-md p-1 text-zinc-400 hover:bg-white/10 hover:text-white" aria-label="Hinweis schließen" @click="mediaError = false"><X :size="16" /></button>
         </div>
       </div>
 
@@ -436,7 +519,7 @@ onBeforeUnmount(() => {
       </aside>
     </div>
 
-    <div v-if="!mini" class="relative z-20 shrink-0 bg-zinc-950 px-4 pb-3 pt-1 sm:px-5" role="group" aria-label="Wiedergabesteuerung">
+    <div v-if="!mini" :class="[hudClass, isFullscreen ? 'absolute inset-x-0 bottom-0 bg-gradient-to-t from-zinc-950/90 to-transparent' : 'relative bg-zinc-950', 'z-20 shrink-0 px-4 pb-3 pt-1 sm:px-5']" data-testid="player-controls" role="group" aria-label="Wiedergabesteuerung" @focusin="onHudFocusIn" @focusout="onHudFocusOut">
       <div class="relative" @mousemove="onTimelineHover" @mouseleave="clearTimelineHover">
         <div v-if="hoveredChapter" class="pointer-events-none absolute bottom-8 z-30 max-w-[280px] -translate-x-1/2 rounded-lg border border-white/10 bg-zinc-800 px-3 py-2 text-[11px] shadow-xl" :style="{ left: `${hoverPosition}%` }" data-testid="chapter-tooltip">
           <span class="mr-2 tabular-nums text-zinc-400">{{ formatDuration(hoverTime) }}</span>{{ hoveredChapter.title }}

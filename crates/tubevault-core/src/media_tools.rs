@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::{BufRead, BufReader, Read};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -221,39 +222,179 @@ pub fn generate_frame_thumbnail(
     }
 }
 
+/// What has to happen to a file before the WKWebView `<video>` element can play it (ADR-0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversionPlan {
+    /// Plays as is.
+    None,
+    /// Video stream is playable, only the container or the audio codec is not: copy video, fix the rest (seconds).
+    Remux { copy_audio: bool },
+    /// Video codec is not playable (e.g. AV1 without hardware decoder): full re-encode (slow).
+    Transcode,
+}
+
+fn normalized_codec(codec: Option<&str>) -> Option<String> {
+    codec
+        .map(|codec| codec.to_ascii_lowercase())
+        .filter(|codec| codec != "none" && !codec.is_empty())
+}
+
+pub fn wkwebview_conversion_plan(
+    video_codec: Option<&str>,
+    audio_codec: Option<&str>,
+    ext: &str,
+) -> ConversionPlan {
+    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
+    let video = normalized_codec(video_codec);
+    let audio = normalized_codec(audio_codec);
+
+    let Some(video) = video else {
+        // Audio only.
+        let ok = match ext.as_str() {
+            "mp3" | "wav" => true,
+            "m4a" => matches!(audio.as_deref(), None | Some("aac" | "mp4a" | "mp3")),
+            _ => false,
+        };
+        return if ok { ConversionPlan::None } else { ConversionPlan::Transcode };
+    };
+
+    let is_h264_or_hevc = matches!(video.as_str(), "h264" | "hevc" | "h265")
+        || video.starts_with("avc1")
+        || video.starts_with("hvc1")
+        || video.starts_with("hev1");
+    let is_vp9 = video == "vp9" || video.starts_with("vp09");
+    if !is_h264_or_hevc && !is_vp9 {
+        return ConversionPlan::Transcode;
+    }
+
+    let audio_copyable = audio
+        .as_deref()
+        .is_none_or(|codec| matches!(codec, "aac" | "mp3" | "alac") || codec.starts_with("mp4a"));
+    // VP9 is only accepted in MP4 (tested in WKWebView); H.264/HEVC also in m4v/mov.
+    let container_ok = match ext.as_str() {
+        "mp4" => true,
+        "m4v" | "mov" => is_h264_or_hevc,
+        _ => false,
+    };
+    if container_ok && audio_copyable {
+        ConversionPlan::None
+    } else {
+        ConversionPlan::Remux { copy_audio: audio_copyable }
+    }
+}
+
+/// True when the file needs the slow full re-encode.
 pub fn needs_wkwebview_transcode(
     video_codec: Option<&str>,
     audio_codec: Option<&str>,
     ext: &str,
 ) -> bool {
-    let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-    let video = video_codec
-        .map(|codec| codec.to_ascii_lowercase())
-        .filter(|codec| codec != "none" && !codec.is_empty());
-    let audio = audio_codec
-        .map(|codec| codec.to_ascii_lowercase())
-        .filter(|codec| codec != "none" && !codec.is_empty());
+    wkwebview_conversion_plan(video_codec, audio_codec, ext) == ConversionPlan::Transcode
+}
 
-    if video.is_none() {
-        return match ext.as_str() {
-            "mp3" | "wav" => false,
-            "m4a" => !matches!(audio.as_deref(), None | Some("aac" | "mp4a" | "mp3")),
-            _ => true,
-        };
-    }
-    if !matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
-        return true;
-    }
-    let video_supported = video.as_deref().is_some_and(|codec| {
-        matches!(codec, "h264" | "hevc" | "h265")
-            || codec.starts_with("avc1")
-            || codec.starts_with("hvc1")
-            || codec.starts_with("hev1")
+/// Runs a prepared ffmpeg command with `-progress pipe:1` and reports percentages.
+/// Returns ffmpeg's stderr as the error text.
+fn run_ffmpeg_with_progress(
+    command: &mut Command,
+    duration_sec: Option<f64>,
+    on_progress: &(dyn Fn(f64) + Send + Sync),
+) -> Result<(), String> {
+    command
+        .args(["-progress", "pipe:1", "-nostats"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    on_progress(0.0);
+    let mut child = command.spawn().map_err(|error| error.to_string())?;
+    // stderr must be drained concurrently, otherwise ffmpeg can block on a full pipe.
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
     });
-    let audio_supported = audio.as_deref().is_none_or(|codec| {
-        matches!(codec, "aac" | "mp3" | "alac") || codec.starts_with("mp4a")
-    });
-    !(video_supported && audio_supported)
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(pct) = duration_sec.and_then(|d| parse_progress_pct(&line, d)) {
+                on_progress(pct);
+            }
+        }
+    }
+    let status = child.wait().map_err(|error| error.to_string())?;
+    let stderr_text = stderr_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if status.success() {
+        on_progress(100.0);
+        Ok(())
+    } else {
+        Err(stderr_text.trim().to_string())
+    }
+}
+
+/// Copies the video stream into an MP4 and only converts what WKWebView cannot play (seconds, no quality loss).
+pub fn remux_to_wkwebview_mp4_with_progress(
+    ffmpeg_path: &str,
+    input: &Path,
+    output: &Path,
+    copy_audio: bool,
+    video_codec: Option<&str>,
+    duration_sec: Option<f64>,
+    on_progress: &(dyn Fn(f64) + Send + Sync),
+) -> CoreResult<()> {
+    if input == output {
+        return Err(CoreError::InvalidInput(
+            "Ziel muss sich vom Ausgangspfad unterscheiden".into(),
+        ));
+    }
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut command = Command::new(ffmpeg_path);
+    command
+        .arg("-y")
+        .arg("-i")
+        .arg(input)
+        // Only the first video and audio stream: MP4 cannot hold WebM subtitles or data streams.
+        .args(["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy"]);
+    let hevc = video_codec
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|codec| codec.contains("hevc") || codec.contains("h265") || codec.starts_with("hvc1") || codec.starts_with("hev1"));
+    if hevc {
+        command.args(["-tag:v", "hvc1"]);
+    }
+    if copy_audio {
+        command.args(["-c:a", "copy"]);
+    } else {
+        command.args(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    command.args(["-movflags", "+faststart"]).arg(output);
+    run_ffmpeg_with_progress(&mut command, duration_sec, on_progress)
+        .map_err(|error| CoreError::ExternalTool(format!("Umverpacken fehlgeschlagen: {error}")))
+}
+
+/// Converts according to `plan`. `Transcode` (and `None`, when the user asked for an explicit optimisation)
+/// re-encode with VideoToolbox.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_to_wkwebview_mp4(
+    ffmpeg_path: &str,
+    input: &Path,
+    output: &Path,
+    plan: ConversionPlan,
+    video_codec: Option<&str>,
+    is_4k_or_hdr: bool,
+    duration_sec: Option<f64>,
+    on_progress: &(dyn Fn(f64) + Send + Sync),
+) -> CoreResult<()> {
+    match plan {
+        ConversionPlan::Remux { copy_audio } => remux_to_wkwebview_mp4_with_progress(
+            ffmpeg_path, input, output, copy_audio, video_codec, duration_sec, on_progress,
+        ),
+        ConversionPlan::Transcode | ConversionPlan::None => transcode_to_wkwebview_mp4_with_progress(
+            ffmpeg_path, input, output, is_4k_or_hdr, duration_sec, on_progress,
+        ),
+    }
 }
 
 pub fn transcode_to_wkwebview_mp4(
@@ -261,6 +402,27 @@ pub fn transcode_to_wkwebview_mp4(
     input: &Path,
     output: &Path,
     is_4k_or_hdr: bool,
+) -> CoreResult<()> {
+    transcode_to_wkwebview_mp4_with_progress(ffmpeg_path, input, output, is_4k_or_hdr, None, &|_| {})
+}
+
+/// Parses one `-progress` line (`out_time_us=123`) into a percentage of `duration_sec`.
+pub(crate) fn parse_progress_pct(line: &str, duration_sec: f64) -> Option<f64> {
+    let value = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms="))?;
+    let micros: f64 = value.trim().parse().ok()?;
+    if duration_sec <= 0.0 || micros < 0.0 {
+        return None;
+    }
+    Some((micros / 1_000_000.0 / duration_sec * 100.0).clamp(0.0, 99.0))
+}
+
+pub fn transcode_to_wkwebview_mp4_with_progress(
+    ffmpeg_path: &str,
+    input: &Path,
+    output: &Path,
+    is_4k_or_hdr: bool,
+    duration_sec: Option<f64>,
+    on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> CoreResult<()> {
     if input == output {
         return Err(CoreError::InvalidInput(
@@ -290,13 +452,9 @@ pub fn transcode_to_wkwebview_mp4(
             command.args(["-q:v", "60"]);
         }
         command.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
-        match command.arg(output).output() {
-            Ok(result) if result.status.success() => return Ok(()),
-            Ok(result) => errors.push(format!(
-                "{}: {}",
-                encoder,
-                String::from_utf8_lossy(&result.stderr).trim()
-            )),
+        command.arg(output);
+        match run_ffmpeg_with_progress(&mut command, duration_sec, on_progress) {
+            Ok(()) => return Ok(()),
             Err(error) => errors.push(format!("{}: {}", encoder, error)),
         }
     }
@@ -404,15 +562,80 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_codecs_and_containers_need_transcoding() {
-        for codec in ["vp9", "vp09", "av1", "av01"] {
-            assert!(needs_wkwebview_transcode(Some(codec), Some("aac"), "mp4"));
+    fn parses_ffmpeg_progress_lines() {
+        assert_eq!(parse_progress_pct("out_time_us=30000000", 60.0), Some(50.0));
+        assert_eq!(parse_progress_pct("out_time_us=90000000", 60.0), Some(99.0));
+        assert_eq!(parse_progress_pct("frame=12", 60.0), None);
+        assert_eq!(parse_progress_pct("out_time_us=N/A", 60.0), None);
+        assert_eq!(parse_progress_pct("out_time_us=1000", 0.0), None);
+    }
+
+    #[test]
+    fn av1_and_unknown_video_codecs_need_a_full_transcode() {
+        for codec in ["av1", "av01", "av01.0.12M.08", "vp8", "theora"] {
+            assert!(needs_wkwebview_transcode(Some(codec), Some("aac"), "mp4"), "{codec}");
         }
-        assert!(needs_wkwebview_transcode(Some("h264"), Some("opus"), "mp4"));
-        assert!(needs_wkwebview_transcode(Some("h264"), Some("vorbis"), "mkv"));
-        assert!(needs_wkwebview_transcode(Some("h264"), Some("aac"), "webm"));
-        assert!(needs_wkwebview_transcode(None, Some("opus"), "m4a"));
-        assert!(needs_wkwebview_transcode(None, Some("opus"), "opus"));
+    }
+
+    #[test]
+    fn vp9_in_mp4_with_aac_plays_natively() {
+        // ADR-0004: verified in a real WKWebView on Apple Silicon.
+        for codec in ["vp9", "vp09.00.50.08"] {
+            assert_eq!(wkwebview_conversion_plan(Some(codec), Some("aac"), "mp4"), ConversionPlan::None);
+            assert_eq!(wkwebview_conversion_plan(Some(codec), Some("mp4a.40.2"), ".mp4"), ConversionPlan::None);
+        }
+        for codec in ["h264", "avc1.640028", "hevc", "hvc1.1.6.L153"] {
+            assert_eq!(wkwebview_conversion_plan(Some(codec), Some("aac"), "mp4"), ConversionPlan::None);
+        }
+    }
+
+    #[test]
+    fn wrong_container_or_audio_is_only_remuxed() {
+        use ConversionPlan::Remux;
+        // WebM/MKV container with a playable video codec: copy the video.
+        assert_eq!(wkwebview_conversion_plan(Some("vp9"), Some("opus"), "webm"), Remux { copy_audio: false });
+        assert_eq!(wkwebview_conversion_plan(Some("h264"), Some("aac"), "mkv"), Remux { copy_audio: true });
+        assert_eq!(wkwebview_conversion_plan(Some("h264"), Some("vorbis"), "mkv"), Remux { copy_audio: false });
+        // Opus/Vorbis audio in an MP4 is converted to AAC, video untouched.
+        assert_eq!(wkwebview_conversion_plan(Some("h264"), Some("opus"), "mp4"), Remux { copy_audio: false });
+        // VP9 is only trusted in MP4, not in MOV.
+        assert_eq!(wkwebview_conversion_plan(Some("vp9"), Some("aac"), "mov"), Remux { copy_audio: true });
+        assert!(!needs_wkwebview_transcode(Some("vp9"), Some("opus"), "webm"));
+    }
+
+    #[test]
+    fn remux_keeps_the_vp9_stream_and_converts_opus_to_aac() {
+        let ffmpeg = "ffmpeg";
+        if Command::new(ffmpeg).arg("-version").output().is_err() {
+            return; // ffmpeg not installed in this environment
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.webm");
+        let output = dir.path().join("out.mp4");
+        let made = Command::new(ffmpeg)
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1", "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus"])
+            .arg(&input)
+            .status();
+        if !matches!(made, Ok(status) if status.success()) {
+            return; // no libvpx-vp9/libopus in this ffmpeg build
+        }
+        let seen = std::sync::Mutex::new(Vec::new());
+        let plan = wkwebview_conversion_plan(Some("vp9"), Some("opus"), "webm");
+        assert_eq!(plan, ConversionPlan::Remux { copy_audio: false });
+        convert_to_wkwebview_mp4(ffmpeg, &input, &output, plan, Some("vp9"), false, Some(1.0), &|pct| seen.lock().unwrap().push(pct)).unwrap();
+        let probe = probe_media("ffprobe", &output).unwrap();
+        assert_eq!(probe.video_codec.as_deref(), Some("vp9"));
+        assert_eq!(probe.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(seen.lock().unwrap().last().copied(), Some(100.0));
+        assert_eq!(wkwebview_conversion_plan(probe.video_codec.as_deref(), probe.audio_codec.as_deref(), "mp4"), ConversionPlan::None);
+    }
+
+    #[test]
+    fn audio_only_files_follow_container_rules() {
+        assert_eq!(wkwebview_conversion_plan(None, Some("aac"), "m4a"), ConversionPlan::None);
+        assert_eq!(wkwebview_conversion_plan(Some("none"), Some("mp3"), "mp3"), ConversionPlan::None);
+        assert_eq!(wkwebview_conversion_plan(None, Some("opus"), "m4a"), ConversionPlan::Transcode);
+        assert_eq!(wkwebview_conversion_plan(None, Some("opus"), "opus"), ConversionPlan::Transcode);
     }
 
     #[test]

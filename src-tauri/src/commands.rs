@@ -288,12 +288,28 @@ pub async fn open_in_external_player(
     path: String,
 ) -> Result<(), String> {
     let canonical = state.core.verify_known_media_path(&path).await?;
-    Command::new("open")
+    // QuickTime (macOS-Standard) zeigt bei VP9/AV1 oft nur Ton. Daher zuerst VLC/IINA versuchen.
+    for app in ["VLC", "IINA"] {
+        let status = Command::new("open")
+            .arg("-a")
+            .arg(app)
+            .arg("--")
+            .arg(&canonical)
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            return Ok(());
+        }
+    }
+    let status = Command::new("open")
         .arg("--")
         .arg(&canonical)
         .status()
         .map_err(|e| e.to_string())?;
-    Ok(())
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Die Datei konnte nicht geöffnet werden. Installiere VLC oder IINA für alle Formate.".into())
+    }
 }
 
 #[tauri::command]

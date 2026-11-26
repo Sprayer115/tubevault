@@ -9,6 +9,7 @@ import type {
   DownloadJob,
   DownloadProgressEvent,
   DownloadStatusEvent,
+  OptimizeProgressEvent,
   FirefoxAccessStatus,
   FirefoxProfile,
   ImportFileRequest,
@@ -103,6 +104,13 @@ export async function onDownloadProgress(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {}
   return getCurrentWebview().listen<DownloadProgressEvent>('download-progress', (e) => handler(e.payload))
+}
+
+export async function onOptimizeProgress(
+  handler: (payload: OptimizeProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {}
+  return getCurrentWebview().listen<OptimizeProgressEvent>('optimize-progress', (e) => handler(e.payload))
 }
 
 export async function onDownloadStatus(

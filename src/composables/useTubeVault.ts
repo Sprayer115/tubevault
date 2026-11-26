@@ -6,6 +6,7 @@ import {
   onDownloadStatus,
   onLibraryChanged,
   onNetworkStatusChanged,
+  onOptimizeProgress,
   onOnlineUrlChanged,
 } from '../api/client'
 import type { UnlistenFn } from '@tauri-apps/api/event'
@@ -55,6 +56,7 @@ const isDraggingFile = ref(false)
 const toast = ref<string | null>(null)
 const networkStatus = ref<NetworkStatus | null>(null)
 const knownNetworks = ref<KnownNetworkRule[]>([])
+const optimizeProgress = ref<Record<string, number>>({})
 let querySequence = 0
 let toastTimer: ReturnType<typeof setTimeout> | undefined
 let dragDepth = 0
@@ -142,12 +144,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function notify(message: string): void {
+function notify(message: string, durationMs = 3600): void {
   toast.value = message
   if (toastTimer) clearTimeout(toastTimer)
+  if (durationMs <= 0) return
   toastTimer = setTimeout(() => {
     toast.value = null
-  }, 3600)
+  }, durationMs)
 }
 
 function replaceVideo(video: Video): void {
@@ -408,13 +411,18 @@ async function openExternal(video: Video): Promise<void> {
 }
 
 async function optimizeVideo(video: Video): Promise<void> {
-  notify('MP4-Optimierung wurde gestartet.')
+  if (video.id in optimizeProgress.value) return
+  optimizeProgress.value = { ...optimizeProgress.value, [video.id]: 0 }
+  notify(`MP4-Optimierung „${video.title}“: 0 %`, 0)
   try {
     replaceVideo(await api.optimizeVideoToMp4(video.id))
     await refreshLibrary()
     notify('MP4-Optimierung abgeschlossen.')
   } catch (error) {
     notify(`Optimierung fehlgeschlagen: ${errorMessage(error)}`)
+  } finally {
+    const { [video.id]: _done, ...rest } = optimizeProgress.value
+    optimizeProgress.value = rest
   }
 }
 
@@ -536,6 +544,12 @@ async function initialize(): Promise<void> {
       const job = downloads.value.find((item) => item.id === progress.id)
       if (job) Object.assign(job, progress)
     }))
+    registerUnlistener(await onOptimizeProgress(({ videoId, progressPct }) => {
+      if (!(videoId in optimizeProgress.value)) return
+      optimizeProgress.value = { ...optimizeProgress.value, [videoId]: progressPct }
+      const title = videos.value.find((item) => item.id === videoId)?.title
+      if (title) notify(`MP4-Optimierung „${title}“: ${Math.round(progressPct)} %`, 0)
+    }))
     registerUnlistener(await onDownloadStatus(({ job }) => {
       const index = downloads.value.findIndex((item) => item.id === job.id)
       if (index >= 0) downloads.value[index] = job
@@ -597,6 +611,7 @@ async function initialize(): Promise<void> {
 
 export function useTubeVault() {
   return {
+    optimizeProgress,
     activeMode,
     activeView,
     activeCollectionId,

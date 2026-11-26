@@ -57,6 +57,11 @@ pub fn read_profiles_from_dir(base_dir: &Path) -> CoreResult<Vec<FirefoxProfile>
             install_defaults.push(value.to_string());
         }
     }
+    // Firefox' install-specific default (installs.ini / [Install…]) is the profile the browser really
+    // opens. A legacy `Default=1` on another [ProfileN] section may point at an unused empty profile.
+    let install_default_matches = profiles
+        .iter()
+        .any(|profile| install_defaults.contains(&profile.path));
     Ok(profiles
         .into_iter()
         .filter(|profile| !profile.path.is_empty())
@@ -79,7 +84,11 @@ pub fn read_profiles_from_dir(base_dir: &Path) -> CoreResult<Vec<FirefoxProfile>
             FirefoxProfile {
                 name,
                 path: resolved.to_string_lossy().into_owned(),
-                is_default: profile.default || install_defaults.contains(&profile.path),
+                is_default: if install_default_matches {
+                    install_defaults.contains(&profile.path)
+                } else {
+                    profile.default
+                },
             }
         })
         .collect())
@@ -106,9 +115,14 @@ fn select_profile<'a>(profiles: &'a [FirefoxProfile], override_name: Option<&str
             })
             .ok_or_else(|| CoreError::NotFound(format!("Firefox-Profil {}", override_name)));
     }
+    // Prefer the default profile, but never settle on one that has no cookie database at all.
+    let has_cookies = |profile: &&FirefoxProfile| Path::new(&profile.path).join("cookies.sqlite").is_file();
     profiles
         .iter()
-        .find(|profile| profile.is_default)
+        .filter(|profile| profile.is_default)
+        .find(has_cookies)
+        .or_else(|| profiles.iter().find(has_cookies))
+        .or_else(|| profiles.iter().find(|profile| profile.is_default))
         .or_else(|| profiles.first())
         .ok_or_else(|| CoreError::NotFound("Kein Firefox-Profil gefunden".into()))
 }
@@ -228,6 +242,40 @@ mod tests {
         assert!(profiles[1].is_default);
         assert_eq!(select_profile(&profiles, None).unwrap().name, "Privat");
         assert_eq!(select_profile(&profiles, Some("work")).unwrap().name, "Arbeit");
+    }
+
+    #[test]
+    #[ignore = "reads the real local Firefox profile"]
+    fn real_local_profile_yields_login_cookies() {
+        let cookies = read_firefox_youtube_cookies(None).unwrap();
+        assert!(cookies.iter().any(|c| c.name == "SID"), "{} cookies, no SID", cookies.len());
+    }
+
+    #[test]
+    fn profile_without_cookie_database_is_skipped() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("Profiles/empty")).unwrap();
+        std::fs::create_dir_all(directory.path().join("Profiles/real")).unwrap();
+        std::fs::write(directory.path().join("Profiles/real/cookies.sqlite"), "").unwrap();
+        std::fs::write(
+            directory.path().join("profiles.ini"),
+            "[Profile0]\nName=empty\nPath=Profiles/empty\nIsRelative=1\nDefault=1\n\n[Profile1]\nName=real\nPath=Profiles/real\nIsRelative=1\n",
+        )
+        .unwrap();
+        let profiles = read_profiles_from_dir(directory.path()).unwrap();
+        assert_eq!(select_profile(&profiles, None).unwrap().name, "real");
+    }
+
+    #[test]
+    fn install_default_wins_over_legacy_default_flag() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("profiles.ini"),
+            "[Profile1]\nName=default\nIsRelative=1\nPath=Profiles/x.default\nDefault=1\n\n[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/y.default-release\n\n[General]\nVersion=2\n\n[Install2656FF1E876E9973]\nDefault=Profiles/y.default-release\nLocked=1\n",
+        )
+        .unwrap();
+        let profiles = read_profiles_from_dir(directory.path()).unwrap();
+        assert_eq!(select_profile(&profiles, None).unwrap().name, "default-release");
     }
 
     #[test]

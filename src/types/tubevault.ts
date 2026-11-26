@@ -243,6 +243,11 @@ export interface AppBootstrap {
   diskUsage: DiskUsage
 }
 
+export interface OptimizeProgressEvent {
+  videoId: string
+  progressPct: number
+}
+
 export interface DownloadProgressEvent {
   id: string
   status: DownloadStatus

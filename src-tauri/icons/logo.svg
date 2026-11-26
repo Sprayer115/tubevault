@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" shape-rendering="geometricPrecision">
+  <defs>
+    <!-- Vibrant coral-vermilion to electric rose-crimson to deep ruby base (spans full 0..1024 to prevent gradient wrap) -->
+    <linearGradient id="bg-vibrant" x1="80" y1="80" x2="944" y2="944" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6B3D"/>
+      <stop offset="36%" stop-color="#FF2D55"/>
+      <stop offset="72%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#9F1239"/>
+    </linearGradient>
+
+    <!-- Pure luminous glyph gradient -->
+    <linearGradient id="glyph-white" x1="512" y1="340" x2="512" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="70%" stop-color="#FFF5F6"/>
+      <stop offset="100%" stop-color="#FFE4E6"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Base vibrant 824x824 macOS squircle (transparent outer margin) -->
+  <path d="M512 100C605.52 100 757.10 104.19 792.56 112.84C828.03 121.50 851.89 134.55 870.67 153.33C889.45 172.11 902.50 195.97 911.16 231.44C919.81 266.90 924 418.48 924 512C924 605.52 919.81 757.10 911.16 792.56C902.50 828.03 889.45 851.89 870.67 870.67C851.89 889.45 828.03 902.50 792.56 911.16C757.10 919.81 605.52 924 512 924C418.48 924 266.90 919.81 231.44 911.16C195.97 902.50 172.11 889.45 153.33 870.67C134.55 851.89 121.50 828.03 112.84 792.56C104.19 757.10 100 605.52 100 512C100 418.48 104.19 266.90 112.84 231.44C121.50 195.97 134.55 172.11 153.33 153.33C172.11 134.55 195.97 121.50 231.44 112.84C266.90 104.19 418.48 100 512 100Z" fill="url(#bg-vibrant)"/>
+
+  <!-- Liquid Glass specular inner rim on squircle -->
+  <path d="M512 103C604.83 103 755.22 107.16 790.41 115.74C825.60 124.33 849.28 137.29 867.93 155.93C886.57 174.58 899.53 198.26 908.12 233.45C916.70 268.64 920.86 419.03 920.86 512C920.86 604.97 916.70 755.36 908.12 790.55C899.53 825.74 886.57 849.42 867.93 868.07C849.28 886.71 825.60 899.67 790.41 908.26C755.22 916.84 604.83 921 512 921C419.17 921 268.78 916.84 233.59 908.26C198.40 899.67 174.72 886.71 156.07 868.07C137.43 849.42 124.47 825.74 115.88 790.55C107.30 755.36 103.14 604.97 103.14 512C103.14 419.03 107.30 268.64 115.88 233.45C124.47 198.26 137.43 174.58 156.07 155.93C174.72 137.29 198.40 124.33 233.59 115.74C268.78 107.16 419.17 103 512 103Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.38" stroke-width="4"/>
+
+  <!-- Crisp layered drop shadow for the Liquid Glass vault chamber -->
+  <rect x="254" y="268" width="516" height="516" rx="124" fill="#500724" fill-opacity="0.16"/>
+  <rect x="254" y="260" width="516" height="516" rx="124" fill="#6B0524" fill-opacity="0.20"/>
+
+  <!-- Translucent Liquid Glass vault chamber -->
+  <rect x="254" y="254" width="516" height="516" rx="124" fill="#FFFFFF" fill-opacity="0.20"/>
+  <rect x="254" y="254" width="516" height="516" rx="124" fill="none" stroke="#FFFFFF" stroke-opacity="0.56" stroke-width="3.5"/>
+
+  <!-- Tactile shadow beneath Play Triangle & Offline Vault Shelf -->
+  <g fill="#6B0524" fill-opacity="0.24" transform="translate(0, 8)">
+    <path d="M416 382V574Q416 601 440 588L626 492Q652 478 626 464L440 368Q416 355 416 382Z"/>
+    <rect x="396" y="638" width="232" height="30" rx="15"/>
+  </g>
+
+  <!-- Hero Play Triangle + Offline Vault Shelf -->
+  <path d="M416 382V574Q416 601 440 588L626 492Q652 478 626 464L440 368Q416 355 416 382Z" fill="url(#glyph-white)"/>
+  <rect x="396" y="638" width="232" height="30" rx="15" fill="url(#glyph-white)" fill-opacity="0.94"/>
+</svg>

@@ -109,6 +109,24 @@ mod macos {
             .map_err(|_| "Timeout beim Setzen der WebView-Cookies".to_string())?
     }
 
+    /// Height of the area at the top of the window that the main WKWebView insets its HTML by
+    /// (title bar / safe area). Native sibling webviews are not inset, so they must be shifted down.
+    pub fn top_inset(webview: &tauri::Webview) -> f64 {
+        let (tx, rx) = mpsc::channel::<f64>();
+        let _ = webview.with_webview(move |platform_webview| {
+            // SAFETY: runs on the main thread with a valid WKWebView pointer.
+            let wk: &WKWebView = unsafe { &*(platform_webview.inner() as *const WKWebView) };
+            let inset = wk.window()
+                .and_then(|w| {
+                    let content_height = w.contentView()?.frame().size.height;
+                    Some((content_height - w.contentLayoutRect().size.height).max(0.0))
+                })
+                .unwrap_or(0.0);
+            let _ = tx.send(inset);
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0.0)
+    }
+
     pub fn go_back(webview: &tauri::Webview) -> Result<(), String> {
         webview
             .with_webview(|platform_webview| {
@@ -135,7 +153,7 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{go_back, go_forward, inject_cookies_into_wkwebview};
+pub use macos::{go_back, go_forward, inject_cookies_into_wkwebview, top_inset};
 
 #[cfg(not(target_os = "macos"))]
 pub fn inject_cookies_into_wkwebview(
@@ -143,6 +161,11 @@ pub fn inject_cookies_into_wkwebview(
     _cookies: Vec<BrowserCookie>,
 ) -> Result<usize, String> {
     Ok(0)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn top_inset(_webview: &tauri::Webview) -> f64 {
+    0.0
 }
 
 #[cfg(not(target_os = "macos"))]

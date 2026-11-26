@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::db::now;
 use crate::error::{CoreError, CoreResult};
 use crate::media_tools::{
-    download_thumbnail, generate_frame_thumbnail, probe_media, transcode_to_wkwebview_mp4,
+    download_thumbnail, generate_frame_thumbnail, probe_media, convert_to_wkwebview_mp4, wkwebview_conversion_plan,
 };
 use crate::models::*;
 use crate::paths::{
@@ -255,7 +255,30 @@ pub(crate) async fn enrich_video_from_url(
     runtime.video(video_id).await
 }
 
+static OPTIMIZING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Releases the per-video optimize lock, also on early return or panic.
+struct OptimizeGuard(String);
+
+impl Drop for OptimizeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = OPTIMIZING.lock() {
+            set.remove(&self.0);
+        }
+    }
+}
+
 pub(crate) async fn optimize_video_to_mp4(runtime: &CoreRuntime, video_id: &str) -> CoreResult<Video> {
+    {
+        let mut set = OPTIMIZING.lock().map_err(|_| CoreError::InvalidInput("Sperre defekt".into()))?;
+        if !set.insert(video_id.to_string()) {
+            return Err(CoreError::InvalidInput(
+                "Dieses Video wird bereits optimiert.".into(),
+            ));
+        }
+    }
+    let _guard = OptimizeGuard(video_id.to_string());
     let mut video = runtime.video(video_id).await?;
     let settings = runtime.settings().await;
     let source = PathBuf::from(&video.resolved_path);
@@ -279,12 +302,33 @@ pub(crate) async fn optimize_video_to_mp4(runtime: &CoreRuntime, video_id: &str)
     let source_for_transcode = source.clone();
     let output_for_transcode = temporary_path.clone();
     let high_resolution = video.height.unwrap_or(0) > 1080;
+    let duration_sec = Some(video.duration_sec).filter(|d| *d > 0.0);
+    let event_tx = runtime.event_tx.clone();
+    let progress_video_id = video.id.clone();
+    let source_ext = source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_string();
+    let plan = wkwebview_conversion_plan(video.video_codec.as_deref(), video.audio_codec.as_deref(), &source_ext);
+    let video_codec = video.video_codec.clone();
     tokio::task::spawn_blocking(move || {
-        transcode_to_wkwebview_mp4(
+        convert_to_wkwebview_mp4(
             &ffmpeg,
             &source_for_transcode,
             &output_for_transcode,
+            plan,
+            video_codec.as_deref(),
             high_resolution,
+            duration_sec,
+            &|pct| {
+                let _ = event_tx.send(crate::models::CoreEvent::OptimizeProgress(
+                    crate::models::OptimizeProgressEvent {
+                        video_id: progress_video_id.clone(),
+                        progress_pct: pct,
+                    },
+                ));
+            },
         )
     })
     .await

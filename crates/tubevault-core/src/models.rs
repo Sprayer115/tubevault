@@ -435,10 +435,18 @@ pub struct BrowserCookie {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeProgressEvent {
+    pub video_id: String,
+    pub progress_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "payload")]
 pub enum CoreEvent {
     DownloadProgress(DownloadProgressEvent),
     DownloadStatus(DownloadStatusEvent),
     NetworkStatusChanged(NetworkStatus),
+    OptimizeProgress(OptimizeProgressEvent),
     LibraryChanged,
 }
