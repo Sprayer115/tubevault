@@ -14,6 +14,22 @@ use tubevault_core::TubeVaultCore;
 use crate::commands::AppState;
 use crate::online_webview::{OnlineWebviewState, MAIN_WEBVIEW_LABEL};
 
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    if let Some(mtm) = MainThreadMarker::new() {
+        let bytes: &[u8] = include_bytes!("../icons/icon.png");
+        let data = NSData::with_bytes(bytes);
+        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+            let ns_app = NSApplication::sharedApplication(mtm);
+            unsafe { ns_app.setApplicationIconImage(Some(&image)) };
+        }
+    }
+}
+
 pub fn run() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -25,6 +41,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            set_macos_dock_icon();
+
             let app_data_dir = app
                 .path()
                 .app_data_dir()
@@ -80,6 +99,9 @@ pub fn run() {
                         }
                         CoreEvent::DownloadStatus(payload) => {
                             let _ = app_events.emit_to(target.clone(), "download-status", payload);
+                        }
+                        CoreEvent::OptimizeProgress(payload) => {
+                            let _ = app_events.emit_to(target.clone(), "optimize-progress", payload);
                         }
                         CoreEvent::LibraryChanged => {
                             let _ = app_events.emit_to(target.clone(), "library-changed", ());

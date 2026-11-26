@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import PlayerView from '../components/PlayerView.vue'
 import { api } from '../api/client'
-import { shouldIgnorePlayerShortcut } from '../utils/player'
+import { HUD_IDLE_MS, shouldHideHud, shouldIgnorePlayerShortcut } from '../utils/player'
 import { makeVideo } from './fixtures'
 
 vi.mock('../api/client', () => ({
@@ -97,5 +97,104 @@ describe('PlayerView', () => {
     await wrapper.findAll('button[aria-label="Player vergrößern"]')[0]!.trigger('click')
     expect(wrapper.emitted('restore')).toHaveLength(1)
     wrapper.unmount()
+  })
+
+  describe('Vollbild-HUD', () => {
+    function setFullscreen(el: Element | null) {
+      Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: el })
+      document.dispatchEvent(new Event('fullscreenchange'))
+    }
+    const hidden = (w: Awaited<ReturnType<typeof mountPlayer>>['wrapper']) => w.get('[data-testid="player-stage"]').attributes('data-hud-hidden') === 'true'
+
+    beforeEach(() => vi.useFakeTimers())
+    afterEach(() => {
+      vi.useRealTimers()
+      setFullscreen(null)
+    })
+
+    it('blendet das HUD im Vollbild nach 2,5 s aus und bei Mausbewegung wieder ein', async () => {
+      const { wrapper } = await mountPlayer()
+      await wrapper.get('[data-testid="player-media"]').trigger('play')
+      setFullscreen(wrapper.get('[data-testid="player-stage"]').element)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+      vi.advanceTimersByTime(HUD_IDLE_MS - 100)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+      vi.advanceTimersByTime(200)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(true)
+      expect(wrapper.get('[data-testid="player-controls"]').classes()).toContain('pointer-events-none')
+      expect(wrapper.get('[data-testid="player-stage"]').classes()).toContain('cursor-none')
+
+      await wrapper.get('[data-testid="player-stage"]').trigger('mousemove')
+      expect(hidden(wrapper)).toBe(false)
+      vi.advanceTimersByTime(HUD_IDLE_MS + 10)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(true)
+      wrapper.unmount()
+    })
+
+    it('blendet außerhalb des Vollbilds, bei Pause und offenem Kapitel-Drawer nie aus', async () => {
+      const { wrapper } = await mountPlayer()
+      await wrapper.get('[data-testid="player-media"]').trigger('play')
+      await flushPromises()
+      vi.advanceTimersByTime(10000)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+
+      setFullscreen(wrapper.get('[data-testid="player-stage"]').element)
+      await wrapper.get('[data-testid="player-media"]').trigger('pause')
+      vi.advanceTimersByTime(10000)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+
+      await wrapper.get('[data-testid="player-media"]').trigger('play')
+      await wrapper.get('button[aria-label="Kapitel anzeigen"]').trigger('click')
+      vi.advanceTimersByTime(10000)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('zeigt das HUD bei Tastendruck und Fokus in der Leiste wieder', async () => {
+      const { wrapper } = await mountPlayer()
+      await wrapper.get('[data-testid="player-media"]').trigger('play')
+      setFullscreen(wrapper.get('[data-testid="player-stage"]').element)
+      await flushPromises()
+      vi.advanceTimersByTime(HUD_IDLE_MS + 10)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(true)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }))
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+      vi.advanceTimersByTime(HUD_IDLE_MS + 10)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(true)
+      await wrapper.get('[data-testid="player-controls"] button').trigger('focusin')
+      expect(hidden(wrapper)).toBe(false)
+      vi.advanceTimersByTime(10000)
+      await flushPromises()
+      expect(hidden(wrapper)).toBe(false)
+      wrapper.unmount()
+    })
+
+    it('räumt den Timer beim Unmount auf', async () => {
+      const { wrapper } = await mountPlayer()
+      const baseline = vi.getTimerCount()
+      await wrapper.get('[data-testid="player-media"]').trigger('play')
+      setFullscreen(wrapper.get('[data-testid="player-stage"]').element)
+      await flushPromises()
+      expect(vi.getTimerCount()).toBe(baseline + 1)
+      wrapper.unmount()
+      expect(vi.getTimerCount()).toBe(baseline)
+    })
+
+    it('shouldHideHud verlangt alle Bedingungen', () => {
+      const base = { fullscreen: true, playing: true, chaptersOpen: false, focusInside: false, idle: true }
+      expect(shouldHideHud(base)).toBe(true)
+      for (const key of ['fullscreen', 'playing', 'idle'] as const) expect(shouldHideHud({ ...base, [key]: false })).toBe(false)
+      for (const key of ['chaptersOpen', 'focusInside'] as const) expect(shouldHideHud({ ...base, [key]: true })).toBe(false)
+    })
   })
 })

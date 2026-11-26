@@ -89,7 +89,7 @@ Wenn eine Internetverbindung besteht, lässt sich im selben Fenster nahtlos in d
   - **Verlinkter Import (`is_managed_file = false`):** nur gecachtes Thumbnail + DB-Zeile werden entfernt; die Originaldatei bleibt unberührt.
 - **WKWebView-Codec-Strategie:**
   - `<= 1080p`: bevorzugt direkt MP4 (`avc1` H.264 + `mp4a` AAC) ohne Neucodierung.
-  - `> 1080p` / VP9 / AV1 / Opus: automatische Umwandlung nach `.mp4` über Apple Hardware-Encoder (`hevc_videotoolbox` + `aac`, Fallback `h264_videotoolbox`), sofern *„Original-Codec behalten“* nicht aktiviert ist.
+  - AV1 und andere nicht abspielbare Codecs: automatische Umwandlung nach `.mp4` über Apple Hardware-Encoder (`hevc_videotoolbox` + `aac`, Fallback `h264_videotoolbox`), sofern *„Original-Codec behalten“* nicht aktiviert ist. VP9/H.264/HEVC mit falschem Container oder Opus-Audio werden nur umverpackt (Video-Stream bleibt unverändert), VP9 in MP4 mit AAC läuft nativ; 4K wird bevorzugt als VP9 geladen (siehe ADR-0004, ersetzt ADR-0003).
   - Nur Audio: `.m4a` (AAC).
 
 ---

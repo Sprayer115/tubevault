@@ -174,19 +174,30 @@ fn best_stream<'a>(formats: &'a [FormatStream], max_height: Option<u32>, video: 
                 b.acodec.as_deref().is_some_and(|codec| codec.starts_with("mp4a") || codec == "aac")
             };
             let preference = (prefer_native && native_a).cmp(&(prefer_native && native_b));
+            // Same resolution: a codec WKWebView plays (H.264/HEVC/VP9) beats AV1, which needs a re-encode.
+            let playable = |stream: &FormatStream| {
+                video
+                    && stream.vcodec.as_deref().is_some_and(|codec| {
+                        codec.starts_with("avc1") || codec.starts_with("vp09") || codec.starts_with("hvc1") || codec.starts_with("hev1") || codec == "h264" || codec == "vp9"
+                    })
+            };
             preference
                 .then_with(|| a.height.unwrap_or(0).cmp(&b.height.unwrap_or(0)))
+                .then_with(|| playable(a).cmp(&playable(b)))
                 .then_with(|| a.tbr_kbps.unwrap_or(0.0).total_cmp(&b.tbr_kbps.unwrap_or(0.0)))
                 .then_with(|| a.filesize_bytes.cmp(&b.filesize_bytes))
         })
 }
 
 pub fn build_quality_presets(formats: &[FormatStream], _duration_sec: f64) -> Vec<QualityPresetOption> {
+    // ADR-0004: VP9 (plays natively in WKWebView) before AV1 (needs a slow re-encode). Highest resolution wins
+    // within the VP9 group, so 4K is used whenever YouTube offers it as VP9.
+    const BEST: &str = "bestvideo[vcodec^=vp09]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=vp09]+bestaudio/bestvideo+bestaudio/best";
     const P1080: &str = "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]";
     const P720: &str = "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]";
     const P480: &str = "bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]";
     let specs = [
-        (QualityPreset::Best4k, "Beste (bis 4K)", "bestvideo+bestaudio/best", "Beste", MediaType::Video, None),
+        (QualityPreset::Best4k, "Beste (bis 4K)", BEST, "Beste", MediaType::Video, None),
         (QualityPreset::P1080, "1080p Full HD", P1080, "1080p", MediaType::Video, Some(1080)),
         (QualityPreset::P720, "720p HD", P720, "720p", MediaType::Video, Some(720)),
         (QualityPreset::P480, "480p", P480, "480p", MediaType::Video, Some(480)),
@@ -216,12 +227,12 @@ pub fn build_quality_presets(formats: &[FormatStream], _duration_sec: f64) -> Ve
             };
             let needs_transcode = media_type == MediaType::Video
                 && video.is_some_and(|stream| {
-                    stream.height.unwrap_or(0) > 1080
-                        || needs_wkwebview_transcode(
-                            stream.vcodec.as_deref(),
-                            audio.and_then(|stream| stream.acodec.as_deref()),
-                            &stream.ext,
-                        )
+                    // The merged download is an MP4, so judge the codecs, not the source container.
+                    needs_wkwebview_transcode(
+                        stream.vcodec.as_deref(),
+                        audio.and_then(|stream| stream.acodec.as_deref()),
+                        "mp4",
+                    )
                 });
             QualityPresetOption {
                 preset,
@@ -418,10 +429,39 @@ mod tests {
         assert_eq!(probe.presets.len(), 5);
         assert_eq!(probe.presets[1].quality_label, "1080p");
         assert!(!probe.presets[1].needs_transcode);
-        assert!(probe.presets[0].needs_transcode);
+        // ADR-0004: 4K as VP9 plays natively, so no re-encode is announced.
+        assert!(!probe.presets[0].needs_transcode);
+        assert!(probe.presets[0].format_selector.starts_with("bestvideo[vcodec^=vp09]"));
         assert!(probe.presets[4].available);
         assert_eq!(probe.formats[0].filesize_bytes, Some(1_600_000));
         assert_eq!(probe.presets[1].estimated_bytes, Some(51_600_000));
+    }
+
+    #[test]
+    fn best_preset_prefers_vp9_over_av1_at_the_same_resolution() {
+        let json = r##"{
+          "id":"abcdefghijk", "title":"T", "uploader":"K", "duration":100,
+          "formats":[
+            {"format_id":"audio","ext":"m4a","acodec":"mp4a.40.2","vcodec":"none","tbr":128},
+            {"format_id":"av1","ext":"mp4","vcodec":"av01.0.12M.08","acodec":"none","height":2160,"width":3840,"tbr":9000},
+            {"format_id":"vp9","ext":"webm","vcodec":"vp09.00.50.08","acodec":"none","height":2160,"width":3840,"tbr":7000}
+          ]
+        }"##;
+        let probe = parse_probe_json(json).unwrap();
+        assert!(!probe.presets[0].needs_transcode, "VP9 must win over the higher-bitrate AV1");
+    }
+
+    #[test]
+    fn av1_only_best_preset_announces_a_transcode() {
+        let json = r##"{
+          "id":"abcdefghijk", "title":"T", "uploader":"K", "duration":100,
+          "formats":[
+            {"format_id":"audio","ext":"m4a","acodec":"mp4a.40.2","vcodec":"none","tbr":128},
+            {"format_id":"av1","ext":"mp4","vcodec":"av01.0.12M.08","acodec":"none","height":2160,"width":3840,"tbr":9000}
+          ]
+        }"##;
+        let probe = parse_probe_json(json).unwrap();
+        assert!(probe.presets[0].needs_transcode);
     }
 
     fn test_settings() -> Settings {

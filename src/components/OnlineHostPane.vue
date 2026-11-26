@@ -8,35 +8,55 @@ const host = useTemplateRef<HTMLDivElement>('host')
 const vault = useTubeVault()
 let observer: ResizeObserver | null = null
 let frame = 0
+let poll: ReturnType<typeof setInterval> | undefined
+let lastSent = ''
 
-function updateBounds(): void {
+// Die native YouTube-WebView liegt über dem HTML. Rutscht die Kopfzeile (Buttons, Toast, Banner),
+// ändert sich die Position des Hosts, ohne dass sich zwingend seine Größe ändert. Deshalb wird die
+// Position bei jeder Layoutänderung und zusätzlich per Polling gegen den zuletzt gesendeten Wert geprüft.
+function updateBounds(force = false): void {
   cancelAnimationFrame(frame)
   frame = requestAnimationFrame(() => {
     const element = host.value
     if (!element || vault.activeMode.value !== 'online') return
     const rect = element.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return
-    void api.onlineSetBounds({
-      x: rect.x,
-      y: rect.y,
-      width: rect.width,
-      height: rect.height,
-    }).catch((error) => console.warn('Online-WebView-Größe konnte nicht gesetzt werden:', error))
+    const bounds = {
+      x: Math.round(rect.x),
+      y: Math.round(rect.y),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    }
+    const key = `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`
+    if (!force && key === lastSent) return
+    lastSent = key
+    void api.onlineSetBounds(bounds).catch((error) => {
+      lastSent = ''
+      console.warn('Online-WebView-Größe konnte nicht gesetzt werden:', error)
+    })
   })
 }
 
 onMounted(() => {
-  updateBounds()
+  updateBounds(true)
   if (typeof ResizeObserver !== 'undefined' && host.value) {
-    observer = new ResizeObserver(updateBounds)
+    observer = new ResizeObserver(() => updateBounds())
     observer.observe(host.value)
+    observer.observe(document.body)
   }
-  window.addEventListener('resize', updateBounds)
+  window.addEventListener('resize', onResize)
+  poll = setInterval(() => updateBounds(), 250)
 })
+
+function onResize(): void {
+  // Vollbild/Titelleiste ändern den nativen Inset, ohne dass sich das DOM-Rechteck ändert.
+  updateBounds(true)
+}
 
 onBeforeUnmount(() => {
   observer?.disconnect()
-  window.removeEventListener('resize', updateBounds)
+  if (poll) clearInterval(poll)
+  window.removeEventListener('resize', onResize)
   cancelAnimationFrame(frame)
 })
 </script>

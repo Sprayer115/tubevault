@@ -41,9 +41,12 @@ const triggerBtn = useTemplateRef<HTMLButtonElement>('triggerBtn')
 const watchPercent = computed(() => props.video.durationSec > 0
   ? Math.min(100, (props.video.watchPositionSec / props.video.durationSec) * 100)
   : 0)
+// Spiegelt die Regel aus ADR-0004: Nicht-MP4-Container oder Codecs ohne Hardware-/Systemdecoder (AV1) brauchen Umwandlung.
 const needsOptimization = computed(() => {
+  if (props.video.mediaType !== 'video') return false
   const path = props.video.filePath.toLowerCase()
-  return !path.endsWith('.mp4') && props.video.mediaType === 'video'
+  const codec = (props.video.videoCodec ?? '').toLowerCase()
+  return !path.endsWith('.mp4') || codec.startsWith('av01') || codec === 'av1'
 })
 
 function action(callback: () => void): void {

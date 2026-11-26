@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::db::now;
 use crate::error::{CoreError, CoreResult};
 use crate::media_tools::{
-    generate_frame_thumbnail, needs_wkwebview_transcode, probe_media,
-    transcode_to_wkwebview_mp4,
+    convert_to_wkwebview_mp4, generate_frame_thumbnail, probe_media, wkwebview_conversion_plan,
+    ConversionPlan,
 };
 use crate::models::*;
 use crate::paths::{
@@ -420,23 +420,36 @@ async fn execute_download(
         .and_then(|extension| extension.to_str())
         .unwrap_or("mp4")
         .to_string();
-    let should_transcode = !job.keep_original_codec
-        && job.media_type == MediaType::Video
-        && (job.needs_transcode
-            || needs_wkwebview_transcode(
-                probe.video_codec.as_deref(),
-                probe.audio_codec.as_deref(),
-                &extension,
-            ));
-    if should_transcode {
+    // The probe of the real file decides (ADR-0004); the preset estimate is only a hint for the UI.
+    let plan = if job.keep_original_codec || job.media_type != MediaType::Video {
+        ConversionPlan::None
+    } else {
+        wkwebview_conversion_plan(
+            probe.video_codec.as_deref(),
+            probe.audio_codec.as_deref(),
+            &extension,
+        )
+    };
+    if plan != ConversionPlan::None {
         set_status(runtime, &job.id, DownloadStatus::Processing, None).await?;
         let output = Path::new(&job.temp_dir).join("tubevault-transcoded.mp4");
         let input = final_path.clone();
         let ffmpeg = settings.ffmpeg_path.clone();
         let output_clone = output.clone();
         let high_resolution = probe.height.unwrap_or(0) > 1080;
+        let video_codec = probe.video_codec.clone();
+        let duration_sec = Some(probe.duration_sec).filter(|d| *d > 0.0);
         tokio::task::spawn_blocking(move || {
-            transcode_to_wkwebview_mp4(&ffmpeg, &input, &output_clone, high_resolution)
+            convert_to_wkwebview_mp4(
+                &ffmpeg,
+                &input,
+                &output_clone,
+                plan,
+                video_codec.as_deref(),
+                high_resolution,
+                duration_sec,
+                &|_| {},
+            )
         })
         .await
         .map_err(|error| CoreError::ExternalTool(error.to_string()))??;
