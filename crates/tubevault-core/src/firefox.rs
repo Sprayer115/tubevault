@@ -104,6 +104,13 @@ pub fn read_cookies_from_dir(base_dir: &Path, profile_override: Option<&str>) ->
     read_cookies_from_profile_dir(Path::new(&selected.path))
 }
 
+pub fn resolve_profile_path_from_dir(base_dir: &Path, profile_override: &str) -> Option<String> {
+    let profiles = read_profiles_from_dir(base_dir).ok()?;
+    select_profile(&profiles, Some(profile_override))
+        .ok()
+        .map(|profile| profile.path.clone())
+}
+
 fn select_profile<'a>(profiles: &'a [FirefoxProfile], override_name: Option<&str>) -> CoreResult<&'a FirefoxProfile> {
     if let Some(override_name) = override_name.filter(|name| !name.is_empty()) {
         return profiles
@@ -148,13 +155,27 @@ pub fn read_cookies_from_profile_dir(profile_dir: &Path) -> CoreResult<Vec<Brows
             &copied,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let mut statement = connection.prepare(
+        let has_origin_attributes = {
+            let mut pragma = connection.prepare("PRAGMA table_info(moz_cookies)")?;
+            let cols = pragma.query_map([], |row| row.get::<_, String>(1))?;
+            let found = cols.filter_map(Result::ok).any(|name| name == "originAttributes");
+            found
+        };
+        let query = if has_origin_attributes {
+            "SELECT host, path, name, value, isSecure, isHttpOnly, expiry FROM moz_cookies
+             WHERE (originAttributes = '' OR originAttributes IS NULL)
+               AND (host IN ('youtube.com', '.youtube.com', 'google.com', '.google.com', 'youtu.be', '.youtu.be')
+                    OR host LIKE '%.youtube.com'
+                    OR host LIKE '%.google.com'
+                    OR host LIKE '%.youtu.be')"
+        } else {
             "SELECT host, path, name, value, isSecure, isHttpOnly, expiry FROM moz_cookies
              WHERE host IN ('youtube.com', '.youtube.com', 'google.com', '.google.com', 'youtu.be', '.youtu.be')
                 OR host LIKE '%.youtube.com'
                 OR host LIKE '%.google.com'
-                OR host LIKE '%.youtu.be'",
-        )?;
+                OR host LIKE '%.youtu.be'"
+        };
+        let mut statement = connection.prepare(query)?;
         let rows = statement.query_map([], |row| {
             Ok(BrowserCookie {
                 host: row.get(0)?,
@@ -313,6 +334,24 @@ mod tests {
             }
             other => panic!("Unerwarteter Status: {:?}", other),
         }
+    }
+
+    #[test]
+    fn skips_partitioned_cookies_when_origin_attributes_present() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let database = profile.join("cookies.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE moz_cookies (host TEXT, path TEXT, name TEXT, value TEXT, isSecure INTEGER, isHttpOnly INTEGER, expiry INTEGER, originAttributes TEXT);
+             INSERT INTO moz_cookies VALUES ('.youtube.com','/','PREF','first-party',1,0,1816751326344,'');
+             INSERT INTO moz_cookies VALUES ('.youtube.com','/','PREF','partitioned',1,0,1816751326344,'^partitionKey=%28https%2Creddit.com%29');",
+        ).unwrap();
+        drop(connection);
+        let cookies = read_cookies_from_profile_dir(&profile).unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].value, "first-party");
     }
 
     #[test]

@@ -469,4 +469,171 @@ mod tests {
     fn resolves_paths_with_the_same_public_contract() {
         assert_eq!(crate::paths::resolve_video_path(std::path::Path::new("/library"), "x/video.mp4", true), PathBuf::from("/library/x/video.mp4"));
     }
+
+    #[tokio::test]
+    #[ignore = "real network probe and download test"]
+    async fn real_probe_and_download_work_end_to_end() {
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let app_data = directory.path().join("app-data");
+        let library = directory.path().join("library");
+        std::fs::create_dir_all(&app_data).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+
+        let db = Db::open(&app_data).unwrap();
+        let mut settings = db.get_settings().unwrap();
+        settings.library_dir = library.to_string_lossy().into_owned();
+        settings.cookie_source = CookieSource::Firefox;
+        settings.firefox_profile = Some("default-release".into());
+        settings.ytdlp_path = "/opt/homebrew/bin/yt-dlp".into();
+        settings.ffmpeg_path = "/opt/homebrew/bin/ffmpeg".into();
+        settings.ffprobe_path = "/opt/homebrew/bin/ffprobe".into();
+        db.save_settings(&settings).unwrap();
+        drop(db);
+
+        let core = TubeVaultCore::init(app_data).await.unwrap();
+
+        // 1. Probe the reported video SEzKvOl67cU with Firefox cookies (run via `env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin"` to test minimal launchd PATH).
+        let reported = core
+            .probe_url("https://www.youtube.com/watch?v=SEzKvOl67cU".into())
+            .await
+            .expect("probe_url for SEzKvOl67cU should succeed");
+        assert_eq!(reported.youtube_id.as_deref(), Some("SEzKvOl67cU"));
+        assert!(!reported.title.trim().is_empty());
+        assert!(reported.formats.len() > 5, "expected >5 formats, got {}", reported.formats.len());
+        let best_preset = reported
+            .presets
+            .iter()
+            .find(|p| p.preset == QualityPreset::Best4k)
+            .expect("Best4k preset missing");
+        assert!(best_preset.available, "Best4k preset should be available");
+        assert!(!best_preset.needs_transcode, "Best4k VP9 preset must not announce transcode");
+        assert!(best_preset.format_selector.contains("vp0?9"));
+
+        // 2. Probe and download a short video ("Me at the zoo", 19s).
+        let short_probe = core
+            .probe_url("https://www.youtube.com/watch?v=jNQXAC9IVRw".into())
+            .await
+            .expect("probe_url for jNQXAC9IVRw should succeed");
+        let video_preset = short_probe
+            .presets
+            .iter()
+            .find(|p| p.media_type == MediaType::Video && p.available)
+            .expect("at least one available video preset");
+
+        let mut events = core.subscribe_events();
+        let started_job = core
+            .start_download(StartDownloadRequest {
+                url: short_probe.url.clone(),
+                youtube_id: short_probe.youtube_id.clone(),
+                title: Some(short_probe.title.clone()),
+                channel: Some(short_probe.channel.clone()),
+                thumbnail_url: short_probe.thumbnail_url.clone(),
+                format_selector: video_preset.format_selector.clone(),
+                quality_label: video_preset.quality_label.clone(),
+                media_type: video_preset.media_type,
+                keep_original_codec: false,
+                needs_transcode: video_preset.needs_transcode,
+                allow_deferred_probe: false,
+                chapters: short_probe.chapters.clone(),
+                collection_ids: Vec::new(),
+            })
+            .await
+            .expect("start_download should succeed");
+
+        let completed_job = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                while let Ok(evt) = events.try_recv() {
+                    if let CoreEvent::DownloadStatus(DownloadStatusEvent { job }) = evt {
+                        if job.id == started_job.id {
+                            match job.status {
+                                DownloadStatus::Completed => return job,
+                                DownloadStatus::Failed => {
+                                    panic!("download failed: {:?}", job.error_message);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let jobs = core.list_downloads().await.unwrap();
+                if let Some(job) = jobs.into_iter().find(|j| j.id == started_job.id) {
+                    match job.status {
+                        DownloadStatus::Completed => return job,
+                        DownloadStatus::Failed => {
+                            panic!("download failed: {:?}", job.error_message);
+                        }
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("download timed out after 120s");
+
+        assert!((completed_job.progress_pct - 100.0).abs() < 0.01);
+        assert!(completed_job.downloaded_bytes > 0, "completed job must preserve downloaded_bytes");
+        let video_id = completed_job
+            .video_id
+            .expect("completed job must reference a library video_id");
+        let video = core.get_video(&video_id).await.unwrap();
+        assert!(video.file_exists);
+        assert!(video.file_size_bytes > 0);
+        assert!(video.duration_sec > 0.0);
+        assert!(video.is_managed_file);
+        let canonical_lib = std::fs::canonicalize(&library).unwrap();
+        let canonical_file = std::fs::canonicalize(&video.resolved_path).unwrap();
+        assert!(
+            canonical_file.starts_with(&canonical_lib),
+            "downloaded file {} must reside inside {}",
+            canonical_file.display(),
+            canonical_lib.display()
+        );
+
+        // 3. Verify local HTTP range server responses and auth.
+        let client = reqwest::Client::new();
+        let full_resp = client.get(&video.stream_url).send().await.unwrap();
+        assert_eq!(full_resp.status(), reqwest::StatusCode::OK);
+
+        let range_resp = client
+            .get(&video.stream_url)
+            .header(reqwest::header::RANGE, "bytes=0-1023")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        let range_bytes = range_resp.bytes().await.unwrap();
+        assert!(!range_bytes.is_empty() && range_bytes.len() <= 1024);
+
+        let unauth_url = video
+            .stream_url
+            .split('?')
+            .next()
+            .unwrap()
+            .to_string();
+        let unauth_resp = client.get(&unauth_url).send().await.unwrap();
+        assert!(
+            matches!(
+                unauth_resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ),
+            "expected 401/403 without token, got {}",
+            unauth_resp.status()
+        );
+
+        let thumb_url = video
+            .thumbnail_url
+            .as_deref()
+            .expect("downloaded video should provide a local thumbnail URL");
+        let thumb_resp = client.get(thumb_url).send().await.unwrap();
+        assert_eq!(thumb_resp.status(), reqwest::StatusCode::OK);
+
+        // 4. Verify watch progress & watched status persistence.
+        let progressed = core.update_watch_progress(&video.id, 7.5).await.unwrap();
+        assert!((progressed.watch_position_sec - 7.5).abs() < 0.01);
+        let watched = core.set_video_watched(&video.id, true).await.unwrap();
+        assert!(watched.watched);
+    }
 }

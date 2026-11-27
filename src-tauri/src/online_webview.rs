@@ -28,11 +28,15 @@ pub fn is_allowed_youtube_nav_url(url: &url::Url) -> bool {
         "youtube.com"
             | "youtu.be"
             | "youtube-nocookie.com"
+            | "google.com"
             | "accounts.google.com"
             | "consent.google.com"
             | "myaccount.google.com"
     ) || host.ends_with(".youtube.com")
         || host.ends_with(".youtube-nocookie.com")
+        || host.ends_with(".google.com")
+        || host.starts_with("accounts.google.")
+        || host.starts_with("consent.google.")
 }
 
 pub struct OnlineWebviewState {
@@ -159,7 +163,7 @@ pub async fn set_visible(
     wv.show().map_err(|e| e.to_string())?;
 
     if !was_visible {
-        let _ = sync_firefox_cookies(app, core, state, false).await;
+        let _ = sync_firefox_cookies(app, core, state, true).await;
     }
 
     Ok(())
@@ -182,8 +186,27 @@ pub async fn sync_firefox_cookies(
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
 
+    let has_yt_login = cookies.iter().any(|c| {
+        (c.host == "youtube.com" || c.host == ".youtube.com" || c.host.ends_with(".youtube.com"))
+            && matches!(
+                c.name.as_str(),
+                "LOGIN_INFO" | "SID" | "SAPISID" | "__Secure-1PSID"
+            )
+    });
+
+    // If Firefox has no authenticated `.youtube.com` session cookies, keep any existing
+    // `WKHTTPCookieStore` YouTube session intact instead of overwriting `.youtube.com` cookies.
+    let cookies_to_inject = if has_yt_login {
+        cookies
+    } else {
+        cookies
+            .into_iter()
+            .filter(|c| !(c.host == "youtube.com" || c.host == ".youtube.com" || c.host.ends_with(".youtube.com")))
+            .collect()
+    };
+
     let wv = ensure_youtube_webview(app, core, state)?;
-    let count = macos_cookies::inject_cookies_into_wkwebview(&wv, cookies)?;
+    let count = macos_cookies::inject_cookies_into_wkwebview(&wv, cookies_to_inject)?;
     if reload_after {
         let _ = wv.reload();
     }

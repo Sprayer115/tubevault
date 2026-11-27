@@ -1,10 +1,11 @@
+use std::ffi::OsStr;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult};
-use crate::media_tools::needs_wkwebview_transcode;
+use crate::media_tools::{augmented_tool_path, find_in_path, needs_wkwebview_transcode};
 use crate::models::{
     Chapter, CookieSource, FormatStream, MediaType, QualityPreset, QualityPresetOption, Settings,
 };
@@ -88,11 +89,19 @@ pub fn extract_youtube_id(url: &str) -> Option<String> {
 }
 
 pub fn cookie_args(settings: &Settings) -> Vec<String> {
+    cookie_args_with_firefox_dir(settings, &crate::firefox::default_firefox_dir())
+}
+
+fn cookie_args_with_firefox_dir(settings: &Settings, firefox_dir: &std::path::Path) -> Vec<String> {
     match settings.cookie_source {
         CookieSource::Firefox => vec![
             "--cookies-from-browser".into(),
             match settings.firefox_profile.as_deref().filter(|p| !p.is_empty()) {
-                Some(profile) => format!("firefox:{}", profile),
+                Some(profile) => {
+                    let resolved = crate::firefox::resolve_profile_path_from_dir(firefox_dir, profile)
+                        .unwrap_or_else(|| profile.to_string());
+                    format!("firefox:{}", resolved)
+                }
                 None => "firefox".into(),
             },
         ],
@@ -192,7 +201,7 @@ fn best_stream<'a>(formats: &'a [FormatStream], max_height: Option<u32>, video: 
 pub fn build_quality_presets(formats: &[FormatStream], _duration_sec: f64) -> Vec<QualityPresetOption> {
     // ADR-0004: VP9 (plays natively in WKWebView) before AV1 (needs a slow re-encode). Highest resolution wins
     // within the VP9 group, so 4K is used whenever YouTube offers it as VP9.
-    const BEST: &str = "bestvideo[vcodec^=vp09]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=vp09]+bestaudio/bestvideo+bestaudio/best";
+    const BEST: &str = "bestvideo[vcodec~='^vp0?9']+bestaudio[acodec^=mp4a]/bestvideo[vcodec~='^vp0?9']+bestaudio/bestvideo+bestaudio/best";
     const P1080: &str = "bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]";
     const P720: &str = "bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]";
     const P480: &str = "bestvideo[height<=480][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]";
@@ -302,10 +311,34 @@ pub fn parse_probe_json(json: &str) -> CoreResult<ProbeInfo> {
     })
 }
 
+/// Returns explicit `--js-runtimes` flags only when `deno` (yt-dlp's default) is absent from `path`.
+pub(crate) fn js_runtime_args_for_path(path: &OsStr) -> Vec<String> {
+    if find_in_path("deno", path).is_some() {
+        return Vec::new();
+    }
+    for (runtime, binary) in [("node", "node"), ("bun", "bun"), ("quickjs", "qjs")] {
+        if let Some(bin_path) = find_in_path(binary, path) {
+            return vec![
+                "--js-runtimes".into(),
+                format!("{runtime}:{}", bin_path.display()),
+            ];
+        }
+    }
+    tracing::warn!("Keine unterstützte JavaScript-Laufzeit (deno/node/bun/qjs) im PATH gefunden");
+    Vec::new()
+}
+
 pub fn probe_url(settings: &Settings, url: &str) -> CoreResult<ProbeInfo> {
     let parsed = validate_http_url(url)?;
+    let tool_path = augmented_tool_path(&[
+        &settings.ytdlp_path,
+        &settings.ffmpeg_path,
+        &settings.ffprobe_path,
+    ]);
     let output = Command::new(&settings.ytdlp_path)
-        .args(["--dump-single-json", "--no-playlist", "--no-warnings"])
+        .env("PATH", &tool_path)
+        .args(["--dump-single-json", "--no-playlist"])
+        .args(js_runtime_args_for_path(&tool_path))
         .args(cookie_args(settings))
         .arg("--")
         .arg(parsed.as_str())
@@ -315,6 +348,10 @@ pub fn probe_url(settings: &Settings, url: &str) -> CoreResult<ProbeInfo> {
             "yt-dlp: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        tracing::debug!(stderr = %stderr.trim(), "yt-dlp Warnung beim Laden der Video-Infos");
     }
     parse_probe_json(std::str::from_utf8(&output.stdout).map_err(|error| {
         CoreError::InvalidInput(format!("yt-dlp lieferte kein UTF-8: {}", error))
@@ -380,15 +417,41 @@ mod tests {
 
     #[test]
     fn builds_cookie_arguments() {
+        let firefox_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            firefox_dir.path().join("profiles.ini"),
+            "[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/obfh5d2m.default-release\n",
+        )
+        .unwrap();
         let mut settings = test_settings();
-        assert_eq!(cookie_args(&settings), ["--cookies-from-browser", "firefox"]);
+        assert_eq!(
+            cookie_args_with_firefox_dir(&settings, firefox_dir.path()),
+            ["--cookies-from-browser", "firefox"]
+        );
         settings.firefox_profile = Some("default-release".into());
-        assert_eq!(cookie_args(&settings)[1], "firefox:default-release");
+        assert_eq!(
+            cookie_args_with_firefox_dir(&settings, firefox_dir.path())[1],
+            format!(
+                "firefox:{}",
+                firefox_dir
+                    .path()
+                    .join("Profiles/obfh5d2m.default-release")
+                    .display()
+            )
+        );
+        settings.firefox_profile = Some("custom-profile".into());
+        assert_eq!(
+            cookie_args_with_firefox_dir(&settings, firefox_dir.path())[1],
+            "firefox:custom-profile"
+        );
         settings.cookie_source = CookieSource::CookiesTxt;
         settings.cookies_txt_path = Some("/tmp/cookies.txt".into());
-        assert_eq!(cookie_args(&settings), ["--cookies", "/tmp/cookies.txt"]);
+        assert_eq!(
+            cookie_args_with_firefox_dir(&settings, firefox_dir.path()),
+            ["--cookies", "/tmp/cookies.txt"]
+        );
         settings.cookie_source = CookieSource::None;
-        assert!(cookie_args(&settings).is_empty());
+        assert!(cookie_args_with_firefox_dir(&settings, firefox_dir.path()).is_empty());
     }
 
     #[test]
@@ -431,7 +494,7 @@ mod tests {
         assert!(!probe.presets[1].needs_transcode);
         // ADR-0004: 4K as VP9 plays natively, so no re-encode is announced.
         assert!(!probe.presets[0].needs_transcode);
-        assert!(probe.presets[0].format_selector.starts_with("bestvideo[vcodec^=vp09]"));
+        assert!(probe.presets[0].format_selector.starts_with("bestvideo[vcodec~='^vp0?9']"));
         assert!(probe.presets[4].available);
         assert_eq!(probe.formats[0].filesize_bytes, Some(1_600_000));
         assert_eq!(probe.presets[1].estimated_bytes, Some(51_600_000));
@@ -462,6 +525,100 @@ mod tests {
         }"##;
         let probe = parse_probe_json(json).unwrap();
         assert!(probe.presets[0].needs_transcode);
+    }
+
+    #[test]
+    fn best_preset_matches_vp9_reported_as_vp9_without_zero() {
+        let json = r##"{
+          "id":"SEzKvOl67cU", "title":"T", "uploader":"K", "duration":100,
+          "formats":[
+            {"format_id":"140","ext":"m4a","acodec":"mp4a.40.2","vcodec":"none","tbr":129},
+            {"format_id":"399","ext":"mp4","vcodec":"av01.0.09M.08","acodec":"none","height":1080,"width":1920,"tbr":9000},
+            {"format_id":"303","ext":"webm","vcodec":"vp9","acodec":"none","height":1080,"width":1920,"tbr":1461}
+          ]
+        }"##;
+        let probe = parse_probe_json(json).unwrap();
+        assert!(!probe.presets[0].needs_transcode);
+        assert_eq!(
+            probe.presets[0].format_selector,
+            "bestvideo[vcodec~='^vp0?9']+bestaudio[acodec^=mp4a]/bestvideo[vcodec~='^vp0?9']+bestaudio/bestvideo+bestaudio/best"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_url_adds_tool_directory_to_path_for_js_runtime_discovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tool_dir = dir.path().join("custom-bin");
+        std::fs::create_dir_all(&tool_dir).unwrap();
+        let fake_ytdlp = tool_dir.join("yt-dlp");
+        std::fs::write(
+            &fake_ytdlp,
+            format!(
+                "#!/bin/sh\ncase \":$PATH:\" in\n  *:{}:*) ;;\n  *) echo 'ERROR: [youtube] SEzKvOl67cU: Requested format is not available. Use --list-formats for a list of available formats' >&2; exit 1 ;;\nesac\ncase \" $* \" in\n  *\" --dump-single-json \"*) ;;\n  *) echo 'missing --dump-single-json' >&2; exit 2 ;;\nesac\ncase \" $* \" in\n  *\" --no-warnings \"*) echo 'unexpected --no-warnings' >&2; exit 2 ;;\nesac\nprintf '%s' '{{\"id\":\"SEzKvOl67cU\",\"title\":\"OK\",\"uploader\":\"K\",\"duration\":10,\"formats\":[]}}'\n",
+                tool_dir.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ytdlp).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ytdlp, perms).unwrap();
+
+        let mut settings = test_settings();
+        settings.cookie_source = CookieSource::None;
+        settings.ytdlp_path = fake_ytdlp.to_string_lossy().into_owned();
+
+        let probe = probe_url(&settings, "https://www.youtube.com/watch?v=SEzKvOl67cU").unwrap();
+        assert_eq!(probe.youtube_id.as_deref(), Some("SEzKvOl67cU"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn js_runtime_args_prefer_deno_default_and_fallback_to_node_bun_quickjs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let make_exec = |dir: &std::path::Path, name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "#!/bin/sh\n").unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+            path
+        };
+
+        let dir_with_deno = tempfile::tempdir().unwrap();
+        make_exec(dir_with_deno.path(), "deno");
+        make_exec(dir_with_deno.path(), "node");
+        assert!(js_runtime_args_for_path(dir_with_deno.path().as_os_str()).is_empty());
+
+        let dir_node_only = tempfile::tempdir().unwrap();
+        let node_path = make_exec(dir_node_only.path(), "node");
+        make_exec(dir_node_only.path(), "bun");
+        make_exec(dir_node_only.path(), "qjs");
+        assert_eq!(
+            js_runtime_args_for_path(dir_node_only.path().as_os_str()),
+            vec!["--js-runtimes".to_string(), format!("node:{}", node_path.display())]
+        );
+
+        let dir_bun_only = tempfile::tempdir().unwrap();
+        let bun_path = make_exec(dir_bun_only.path(), "bun");
+        make_exec(dir_bun_only.path(), "qjs");
+        assert_eq!(
+            js_runtime_args_for_path(dir_bun_only.path().as_os_str()),
+            vec!["--js-runtimes".to_string(), format!("bun:{}", bun_path.display())]
+        );
+
+        let dir_quickjs_only = tempfile::tempdir().unwrap();
+        let qjs_path = make_exec(dir_quickjs_only.path(), "qjs");
+        assert_eq!(
+            js_runtime_args_for_path(dir_quickjs_only.path().as_os_str()),
+            vec!["--js-runtimes".to_string(), format!("quickjs:{}", qjs_path.display())]
+        );
+
+        let dir_empty = tempfile::tempdir().unwrap();
+        assert!(js_runtime_args_for_path(dir_empty.path().as_os_str()).is_empty());
     }
 
     fn test_settings() -> Settings {

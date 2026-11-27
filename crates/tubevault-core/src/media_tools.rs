@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::io::{BufRead, BufReader, Read};
@@ -62,7 +64,11 @@ struct ProbeFormat {
 }
 
 fn binary_version(path: &str, version_arg: &str) -> Option<String> {
-    let output = Command::new(path).arg(version_arg).output().ok()?;
+    let output = Command::new(path)
+        .env("PATH", augmented_tool_path(&[path]))
+        .arg(version_arg)
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -111,6 +117,7 @@ pub fn probe_media(ffprobe_path: &str, file_path: &Path) -> CoreResult<MediaProb
         return Err(CoreError::NotFound(file_path.display().to_string()));
     }
     let output = Command::new(ffprobe_path)
+        .env("PATH", augmented_tool_path(&[ffprobe_path]))
         .args([
             "-v",
             "error",
@@ -192,6 +199,7 @@ pub fn probe_media(ffprobe_path: &str, file_path: &Path) -> CoreResult<MediaProb
 
 fn run_thumbnail_command(ffmpeg_path: &str, media_path: &Path, out_jpg: &Path, seek: &str) -> CoreResult<()> {
     let output = Command::new(ffmpeg_path)
+        .env("PATH", augmented_tool_path(&[ffmpeg_path]))
         .args(["-y", "-ss", seek, "-i"])
         .arg(media_path)
         .args(["-vframes", "1", "-q:v", "3"])
@@ -353,6 +361,7 @@ pub fn remux_to_wkwebview_mp4_with_progress(
     }
     let mut command = Command::new(ffmpeg_path);
     command
+        .env("PATH", augmented_tool_path(&[ffmpeg_path]))
         .arg("-y")
         .arg("-i")
         .arg(input)
@@ -440,7 +449,12 @@ pub fn transcode_to_wkwebview_mp4_with_progress(
     let mut errors = Vec::new();
     for (encoder, hevc) in attempts {
         let mut command = Command::new(ffmpeg_path);
-        command.arg("-y").arg("-i").arg(input).args(["-c:v", encoder]);
+        command
+            .env("PATH", augmented_tool_path(&[ffmpeg_path]))
+            .arg("-y")
+            .arg("-i")
+            .arg(input)
+            .args(["-c:v", encoder]);
         if hevc {
             command.args(["-tag:v", "hvc1"]);
         }
@@ -547,6 +561,100 @@ pub(crate) fn binary_fallback(homebrew_path: &str, name: &str) -> String {
     }
 }
 
+/// Builds a `PATH` suitable for macOS GUI launches (where `launchd` only sets `/usr/bin:/bin:/usr/sbin:/sbin`)
+/// so external tools like `yt-dlp` can discover `deno`, `node`, `ffmpeg`, etc.
+pub(crate) fn augmented_tool_path(extra_tool_paths: &[&str]) -> OsString {
+    augmented_tool_path_from(
+        std::env::var_os("PATH").as_deref(),
+        dirs::home_dir().as_deref(),
+        extra_tool_paths,
+    )
+}
+
+pub(crate) fn augmented_tool_path_from(
+    current_path: Option<&OsStr>,
+    home: Option<&Path>,
+    extra_tool_paths: &[&str],
+) -> OsString {
+    let mut dirs_list: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            dirs_list.push(dir);
+        }
+    };
+
+    if let Some(current) = current_path {
+        for dir in std::env::split_paths(current) {
+            push_unique(dir);
+        }
+    }
+
+    for tool_path in extra_tool_paths {
+        if let Some(parent) = Path::new(tool_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                push_unique(parent.to_path_buf());
+            }
+        }
+    }
+
+    for standard in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ] {
+        push_unique(PathBuf::from(standard));
+    }
+
+    if let Some(home) = home {
+        for user_bin in [".deno/bin", ".bun/bin", ".local/bin", ".cargo/bin"] {
+            push_unique(home.join(user_bin));
+        }
+    }
+
+    let valid_dirs: Vec<PathBuf> = dirs_list
+        .into_iter()
+        .filter(|dir| {
+            let valid = std::env::join_paths([dir]).is_ok();
+            if !valid {
+                tracing::warn!(dir = %dir.display(), "Ungültiger PATH-Eintrag wird übersprungen");
+            }
+            valid
+        })
+        .collect();
+
+    std::env::join_paths(valid_dirs).unwrap_or_else(|error| {
+        tracing::warn!(%error, "Erweiterter PATH konnte nicht zusammengebaut werden");
+        current_path.unwrap_or_default().to_os_string()
+    })
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+pub(crate) fn find_in_path(binary: &str, path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| is_executable_file(candidate))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +751,71 @@ mod tests {
         assert_eq!(parse_fraction(Some("30000/1001")), Some(29.97002997002997));
         assert_eq!(parse_fraction(Some("0/0")), None);
         assert_eq!(parse_fraction(Some("25")), Some(25.0));
+    }
+
+    #[test]
+    fn augments_macos_gui_path_and_deduplicates_entries() {
+        let current = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin");
+        let home = Path::new("/Users/test");
+        let combined = augmented_tool_path_from(
+            Some(current),
+            Some(home),
+            &["/custom/bin/yt-dlp", "/custom/bin/ffmpeg", "relative-tool"],
+        );
+        let entries: Vec<PathBuf> = std::env::split_paths(&combined).collect();
+        assert_eq!(
+            entries,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/custom/bin"),
+                PathBuf::from("/opt/homebrew/sbin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/local/sbin"),
+                PathBuf::from("/Users/test/.deno/bin"),
+                PathBuf::from("/Users/test/.bun/bin"),
+                PathBuf::from("/Users/test/.local/bin"),
+                PathBuf::from("/Users/test/.cargo/bin"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_in_path_returns_executable_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let subdir_named_deno = dir.path().join("dir-entry");
+        let non_exec_dir = dir.path().join("noexec");
+        let exec_dir = dir.path().join("exec");
+        std::fs::create_dir_all(subdir_named_deno.join("deno")).unwrap();
+        std::fs::create_dir_all(&non_exec_dir).unwrap();
+        std::fs::create_dir_all(&exec_dir).unwrap();
+
+        let non_exec = non_exec_dir.join("deno");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&non_exec).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&non_exec, perms).unwrap();
+
+        let exec = exec_dir.join("deno");
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&exec).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exec, perms).unwrap();
+
+        let search_path = std::env::join_paths([
+            dir.path().join("missing"),
+            subdir_named_deno,
+            non_exec_dir,
+            exec_dir,
+        ])
+        .unwrap();
+        assert_eq!(find_in_path("deno", &search_path), Some(exec));
+        assert_eq!(find_in_path("missing-bin", &search_path), None);
     }
 }

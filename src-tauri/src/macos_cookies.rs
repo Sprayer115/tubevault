@@ -49,7 +49,11 @@ mod macos {
                     let expires_date = c
                         .expiry_epoch
                         .filter(|&ts| ts > 0)
-                        .map(|ts| NSDate::dateWithTimeIntervalSince1970(ts as f64));
+                        .map(|ts| {
+                            // Modern Firefox stores `moz_cookies.expiry` in milliseconds.
+                            let secs = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+                            NSDate::dateWithTimeIntervalSince1970(secs as f64)
+                        });
 
                     // SAFETY: NSHTTPCookie property keys and values match Foundation requirements.
                     unsafe {

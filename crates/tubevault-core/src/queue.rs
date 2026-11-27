@@ -23,7 +23,10 @@ use crate::paths::{
     app_thumbnails_dir, build_managed_relative_path, make_unique_path, move_file,
     tmp_download_dir,
 };
-use crate::ytdlp::{cookie_args, extract_youtube_id, parse_progress_line, validate_http_url};
+use crate::ytdlp::{
+    cookie_args, extract_youtube_id, js_runtime_args_for_path, parse_progress_line,
+    validate_http_url,
+};
 use crate::CoreRuntime;
 
 const PROGRESS_TEMPLATE: &str = "download:TVPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
@@ -833,6 +836,7 @@ async fn execute_download(
 }
 
 async fn finish_job(runtime: &CoreRuntime, job: &DownloadJob, video_id: &str) -> CoreResult<()> {
+    let latest = runtime.job(&job.id).await.unwrap_or_else(|_| job.clone());
     runtime.db.update_status(&job.id, DownloadStatus::Completed, None, Some(video_id))?;
     runtime.db.update_progress(
         &job.id,
@@ -842,8 +846,8 @@ async fn finish_job(runtime: &CoreRuntime, job: &DownloadJob, video_id: &str) ->
             progress_pct: 100.0,
             speed_bytes_per_sec: None,
             eta_sec: Some(0),
-            downloaded_bytes: job.downloaded_bytes,
-            total_bytes: job.total_bytes,
+            downloaded_bytes: latest.downloaded_bytes,
+            total_bytes: latest.total_bytes,
         },
     )?;
     runtime.db.update_download_pause(&job.id, DownloadStatus::Completed, None, None)?;
@@ -853,6 +857,64 @@ async fn finish_job(runtime: &CoreRuntime, job: &DownloadJob, video_id: &str) ->
     Ok(())
 }
 
+fn build_ytdlp_args(
+    job: &DownloadJob,
+    validated_url: &str,
+    settings: &Settings,
+    tool_path: &std::ffi::OsStr,
+) -> Vec<String> {
+    let mut args = vec![
+        "--continue".into(),
+        "--no-playlist".into(),
+        "--newline".into(),
+        // `--print` implicitly enables quiet mode in yt-dlp, which suppresses progress output unless `--progress` is set.
+        "--progress".into(),
+        "--embed-chapters".into(),
+        "--paths".into(),
+        job.temp_dir.clone(),
+        "-o".into(),
+        "%(title).100s [%(id)s].%(ext)s".into(),
+        "--print".into(),
+        "after_move:TVFINAL:%(filepath)s".into(),
+        "--progress-template".into(),
+        PROGRESS_TEMPLATE.into(),
+        "-f".into(),
+        job.format_selector.clone(),
+        "--ffmpeg-location".into(),
+        settings.ffmpeg_path.clone(),
+    ];
+    args.extend(js_runtime_args_for_path(tool_path));
+    args.extend(cookie_args(settings));
+    if job.include_sponsorblock {
+        args.push("--sponsorblock-mark".into());
+        args.push("default".into());
+    }
+    if job.media_type == MediaType::Audio {
+        args.push("-x".into());
+        args.push("--audio-format".into());
+        args.push("m4a".into());
+    } else {
+        args.push("--merge-output-format".into());
+        args.push("mp4".into());
+    }
+    args.push("--".into());
+    args.push(validated_url.into());
+    args
+}
+
+fn build_ytdlp_command(job: &DownloadJob, validated_url: &str, settings: &Settings) -> Command {
+    let tool_path = crate::media_tools::augmented_tool_path(&[
+        &settings.ytdlp_path,
+        &settings.ffmpeg_path,
+        &settings.ffprobe_path,
+    ]);
+    let mut command = Command::new(&settings.ytdlp_path);
+    command
+        .env("PATH", &tool_path)
+        .args(build_ytdlp_args(job, validated_url, settings, &tool_path));
+    command
+}
+
 async fn run_ytdlp(
     runtime: &CoreRuntime,
     job: &DownloadJob,
@@ -860,38 +922,8 @@ async fn run_ytdlp(
     settings: &Settings,
     cancellation: &CancellationToken,
 ) -> CoreResult<PathBuf> {
-    let mut command = Command::new(&settings.ytdlp_path);
-    command
-        .args([
-            "--continue",
-            "--no-playlist",
-            "--newline",
-            "--embed-chapters",
-            "--paths",
-            &job.temp_dir,
-            "-o",
-            "%(title).100s [%(id)s].%(ext)s",
-            "--print",
-            "after_move:TVFINAL:%(filepath)s",
-            "--progress-template",
-            PROGRESS_TEMPLATE,
-            "-f",
-            &job.format_selector,
-            "--ffmpeg-location",
-            &settings.ffmpeg_path,
-        ])
-        .args(cookie_args(settings));
-    if job.include_sponsorblock {
-        command.args(["--sponsorblock-mark", "default"]);
-    }
-    if job.media_type == MediaType::Audio {
-        command.args(["-x", "--audio-format", "m4a"]);
-    } else {
-        command.args(["--merge-output-format", "mp4"]);
-    }
+    let mut command = build_ytdlp_command(job, validated_url, settings);
     let mut child = command
-        .arg("--")
-        .arg(validated_url)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -1048,5 +1080,145 @@ mod tests {
         assert!(parse_progress_line("TVFINAL:/tmp/video.mp4").is_none());
         let progress = parse_progress_line("TVPROG|downloading|10|100|NA|NA|NA").unwrap();
         assert_eq!(progress.progress_pct(), 10.0);
+    }
+
+    #[test]
+    fn ytdlp_args_force_progress_output_despite_print() {
+        let job = DownloadJob {
+            id: "job-1".into(),
+            youtube_id: Some("dQw4w9WgXcQ".into()),
+            title: "Test".into(),
+            channel: "Kanal".into(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            local_thumbnail_path: None,
+            thumbnail_url: None,
+            format_selector: "bestvideo+bestaudio".into(),
+            quality_label: "1080p".into(),
+            media_type: MediaType::Video,
+            keep_original_codec: false,
+            include_sponsorblock: false,
+            needs_transcode: false,
+            temp_dir: "/tmp/tubevault-test".into(),
+            status: DownloadStatus::Queued,
+            progress_pct: 0.0,
+            speed_bytes_per_sec: None,
+            eta_sec: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error_message: None,
+            video_id: None,
+            chapters: Vec::new(),
+            collection_ids: Vec::new(),
+            pause_reason: None,
+            manual_override: false,
+            retry_count: 0,
+            next_retry_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let settings = Settings {
+            library_dir: "/tmp/library".into(),
+            cookie_source: CookieSource::None,
+            firefox_profile: None,
+            cookies_txt_path: None,
+            default_quality: QualityPreset::P1080,
+            max_concurrent_downloads: 2,
+            sponsorblock_enabled: false,
+            theme: ThemeMode::System,
+            ytdlp_path: "yt-dlp".into(),
+            ffmpeg_path: "ffmpeg".into(),
+            ffprobe_path: "ffprobe".into(),
+            network_policy_mode: NetworkPolicyMode::AllowAll,
+            unknown_network_behavior: UnknownNetworkBehavior::Allow,
+        };
+        let args = build_ytdlp_args(&job, &job.url, &settings, std::ffi::OsStr::new(""));
+        assert!(args.contains(&"--progress".to_string()));
+        assert!(args.contains(&"--newline".to_string()));
+        assert!(args.contains(&"--print".to_string()));
+        assert!(args.contains(&PROGRESS_TEMPLATE.to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ytdlp_args_include_js_runtime_when_deno_absent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = dir.path().join("node");
+        std::fs::write(&node, "#!/bin/sh\n").unwrap();
+        let mut perms = std::fs::metadata(&node).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&node, perms).unwrap();
+
+        let job = DownloadJob {
+            id: "job-1".into(),
+            youtube_id: Some("dQw4w9WgXcQ".into()),
+            title: "Test".into(),
+            channel: "Kanal".into(),
+            url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            local_thumbnail_path: None,
+            thumbnail_url: None,
+            format_selector: "bestvideo+bestaudio".into(),
+            quality_label: "1080p".into(),
+            media_type: MediaType::Video,
+            keep_original_codec: false,
+            include_sponsorblock: false,
+            needs_transcode: false,
+            temp_dir: "/tmp/tubevault-test".into(),
+            status: DownloadStatus::Queued,
+            progress_pct: 0.0,
+            speed_bytes_per_sec: None,
+            eta_sec: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error_message: None,
+            video_id: None,
+            chapters: Vec::new(),
+            collection_ids: Vec::new(),
+            pause_reason: None,
+            manual_override: false,
+            retry_count: 0,
+            next_retry_at: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let settings = Settings {
+            library_dir: "/tmp/library".into(),
+            cookie_source: CookieSource::None,
+            firefox_profile: None,
+            cookies_txt_path: None,
+            default_quality: QualityPreset::P1080,
+            max_concurrent_downloads: 2,
+            sponsorblock_enabled: false,
+            theme: ThemeMode::System,
+            ytdlp_path: "/custom/ytdlp-dir/yt-dlp".into(),
+            ffmpeg_path: "/custom/ffmpeg-dir/ffmpeg".into(),
+            ffprobe_path: "/custom/ffprobe-dir/ffprobe".into(),
+            network_policy_mode: NetworkPolicyMode::AllowAll,
+            unknown_network_behavior: UnknownNetworkBehavior::Allow,
+        };
+
+        let args = build_ytdlp_args(&job, &job.url, &settings, dir.path().as_os_str());
+        assert!(args.windows(2).any(|pair| pair == ["--js-runtimes", &format!("node:{}", node.display())]));
+
+        let command = build_ytdlp_command(&job, &job.url, &settings);
+        let cmd_args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(cmd_args.contains(&"--progress".to_string()));
+        assert!(cmd_args.windows(2).any(|pair| pair == ["--ffmpeg-location", "/custom/ffmpeg-dir/ffmpeg"]));
+        let path_env = command
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, val)| val)
+            .expect("PATH env must be explicitly set on ytdlp command");
+        let dirs: Vec<_> = std::env::split_paths(path_env).collect();
+        assert!(dirs.contains(&PathBuf::from("/custom/ytdlp-dir")));
+        assert!(dirs.contains(&PathBuf::from("/custom/ffmpeg-dir")));
+        assert!(dirs.contains(&PathBuf::from("/custom/ffprobe-dir")));
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
     }
 }
