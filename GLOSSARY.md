@@ -13,7 +13,10 @@ Verbindliche Fachbegriffe für UI-Texte, Rust-Module, TypeScript-Typen und Dokum
 | **Offline-Modus** | `Offline Mode` | Rein lokale Mediathek- und Player-Ansicht ohne passive Netzwerkanfragen. |
 | **Firefox-Cookie-Bridge** | `firefox`, `macos_cookies` | Liest YouTube/Google-Cookies aus einer temporären Kopie von Firefox' `cookies.sqlite` und injiziert sie in den `WKHTTPCookieStore` der `youtube`-WebView. |
 | **Qualitäts-Preset** | `QualityPreset`, `QualityPresetOption` | Vordefinierte Auswahl (*Beste (bis 4K)*, *1080p*, *720p*, *480p*, *Nur Audio (M4A)*). |
-| **Arbeitsordner** | `.tmp/<download_id>/` | Versteckter Zwischenordner unter `<library_dir>/.tmp/` für pausier- und fortsetzbare `yt-dlp --continue`-Downloads. |
+| **Arbeitsordner** | `.tmp/<download_id>/` | Versteckter Zwischenordner unter `<library_dir>/.tmp/` für pausier- und fortsetzbare `yt-dlp --continue`-Downloads. Bleibt bei „Neu versuchen" erhalten, damit die Wiederaufnahme bei der bereits geladenen Stelle beginnt. |
+| **Pausengrund** | `pauseReason` | Grund eines pausierten Downloads: `manual`, `offline`, `networkBlocked` oder `errorBackoff`. |
+| **Fehler-Backoff** | `pauseReason = errorBackoff`, `retryCount`, `nextRetryAt` | Automatische Wiederholung nach einem temporären Netzwerkfehler mit wachsender Wartezeit (5 s bis 10 min); der Fortschritt bleibt erhalten. |
+| **Erlaubtes Netzwerk** | `NetworkStatus`, `known_networks` | Netzwerkregel, die Downloads nur in freigegebenen WLANs erlaubt; sonst pausieren sie mit `pauseReason = networkBlocked`, bis ein erlaubtes Netzwerk verfügbar ist. |
 | **Mini-Player** | `MiniPlayer` | Persistente kompakte Wiedergabeleiste am unteren Fensterrand, wenn während der Wiedergabe zurück in Mediathek oder Downloads gewechselt wird. |
 | **Kapitel** | `Chapter`, `chapters_json` | Zeitmarken (`title`, `startSec`, `endSec`) eines Videos aus YouTube-Metadaten, sichtbar in Player-Zeitleiste und Kapitelliste. |
 | **Weiterschauen** | `InProgress`, `watch_position_sec` | Angefangene, noch nicht als gesehen markierte Videos (`watch_position_sec > 0 && !watched`). |

@@ -22,7 +22,7 @@ Wenn eine Internetverbindung besteht, lässt sich im selben Fenster nahtlos in d
 - **Startverhalten & Konnektivität:**
   - Startet immer im **Online-Modus** mit einem nicht-blockierenden Netzwerk-Check (`<= 1,5 s` gegen `https://www.youtube.com/generate_204`).
   - Ohne Internet schaltet TubeVault automatisch in den **Offline-Modus** mit dezenter Leiste (*„Offline erkannt — Mediathek geöffnet · Erneut prüfen“*).
-  - Mit Internet werden persistierte offene/unterbrochene Downloads aus der vorherigen Session automatisch fortgesetzt.
+  - Mit Internet werden persistierte offene/unterbrochene Downloads aus der vorherigen Session automatisch fortgesetzt; startet die App offline, wartet die Warteschlange selbst auf eine erlaubte Verbindung und läuft ohne Nutzereingriff weiter.
 - **Einzel-Video-Download mit Custom Quality (`yt-dlp` + `ffmpeg`):**
   - 5 schnelle **Qualitäts-Presets**: *Beste (bis 4K)*, *1080p*, *720p*, *480p*, *Nur Audio (M4A)* — jeweils mit geschätzter Dateigröße und Hinweis, falls Hardware-Transcoding nötig wird.
   - Aufklappbare **Experten-Formatwahl** (Stream-Liste: `format_id`, Auflösung, FPS, Video-/Audio-Codec, Dateigröße).
@@ -31,8 +31,9 @@ Wenn eine Internetverbindung besteht, lässt sich im selben Fenster nahtlos in d
   - Keine Untertitel-Logik und keine Bulk-Playlist-Downloads in v1.
 - **Echtes Pause/Fortsetzen & Live-Warteschlange:**
   - Laufende Downloads laden in den versteckten **Arbeitsordner** `<library_dir>/.tmp/<download_id>/` mit `yt-dlp --continue`.
-  - Live-Fortschritt: Prozent, Geschwindigkeit (MB/s), ETA, Phase (`queued`, `probing`, `downloading`, `processing`, `paused`, `completed`, `failed`, `cancelled`).
-  - Aktionen: Pausieren, Fortsetzen, Neu versuchen, Abbrechen & löschen (löscht `.tmp/<download_id>/` sauber), Fertige leeren.
+  - Live-Fortschritt: Prozent, Geschwindigkeit (MB/s), ETA, Phase (`queued`, `probing`, `downloading`, `processing`, `paused`, `completed`, `failed`, `cancelled`) plus `pauseReason` (`manual`, `offline`, `networkBlocked`, `errorBackoff`) und `nextRetryAt`.
+  - Aktionen: Pausieren, Fortsetzen, Neu versuchen (setzt aus den vorhandenen `.part`-Dateien fort), Abbrechen & löschen (löscht `.tmp/<download_id>/` sauber), Fertige leeren.
+  - **Automatischer Neuversuch:** Netzwerkfehler (DNS, Timeouts, Resets, HTTP 5xx/429) werden unbegrenzt mit wachsender Wartezeit erneut versucht (`retryCount`, `nextRetryAt`; 5 s bis 10 min), ohne den Fortschritt zurückzusetzen; bei fehlender Verbindung pausiert der Job mit `pauseReason = offline` bzw. `networkBlocked` und läuft automatisch weiter, sobald ein erlaubtes Netzwerk verfügbar ist. Nur dauerhafte Fehler (Video nicht verfügbar/privat, Format nicht verfügbar, `ffmpeg`-Fehler, Speicherplatz) führen sofort zu `failed`. `yt-dlp` selbst bekommt nur ein kurzes Retry-Budget (`--retries 3`, `--fragment-retries 3`).
   - Konfigurierbare Parallelität (Standard: `2`).
   - Queue-Thumbnails werden lokal gecacht, sodass die Offline-Ansicht null passive Netzwerkanfragen stellt.
 - **Authentifizierung & Firefox-Cookie-Bridge:**

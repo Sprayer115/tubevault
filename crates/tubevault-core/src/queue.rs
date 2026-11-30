@@ -31,7 +31,61 @@ use crate::CoreRuntime;
 
 const PROGRESS_TEMPLATE: &str = "download:TVPROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s";
 const RETRY_BASE_DELAY_SECS: u64 = 5;
-const RETRY_MAX_DELAY_SECS: u64 = 300;
+/// Steady-state retry interval. Long enough to stay power-friendly during a longer outage.
+const RETRY_MAX_DELAY_SECS: u64 = 600;
+
+/// Markers in the combined tool output that identify errors worth retrying.
+const TRANSIENT_ERROR_MARKERS: &[&str] = &[
+    "failed to resolve",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "name or service not known",
+    "network is unreachable",
+    "no route to host",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "connection timed out",
+    "read timed out",
+    "timed out",
+    "timeout",
+    "incompleteread",
+    "incomplete read",
+    "eof occurred",
+    "remote end closed",
+    "unable to download",
+    "unable to connect",
+    "giving up after",
+    "http error 5",
+    "http error 429",
+    "getaddrinfo",
+    "urlopen error",
+    "ssl",
+];
+
+/// Errors that cannot be fixed by waiting and retrying, so the job fails immediately.
+const PERMANENT_ERROR_MARKERS: &[&str] = &[
+    "video unavailable",
+    "this video is not available",
+    "private video",
+    "members-only",
+    "join this channel",
+    "sign in to confirm",
+    "requested format is not available",
+    "unsupported url",
+    "is not a valid url",
+    "ffmpeg not found",
+    "postprocessing:",
+    "no space left",
+    "permission denied",
+];
+
+#[derive(Debug, Clone, Copy)]
+struct ProgressSeed {
+    pct: f64,
+    downloaded: u64,
+    total: Option<u64>,
+}
 
 #[derive(Clone)]
 pub struct DownloadQueue {
@@ -179,22 +233,11 @@ impl DownloadQueue {
                 "Nur fehlgeschlagene, abgebrochene oder pausierte Downloads können neu gestartet werden".into(),
             ));
         }
-        let _ = tokio::fs::remove_dir_all(&job.temp_dir).await;
+        // Keep the work folder: `yt-dlp --continue` resumes the existing `.part` files,
+        // so a retry never starts the download from zero.
         tokio::fs::create_dir_all(&job.temp_dir).await?;
         self.runtime.db.update_download_pause(id, DownloadStatus::Queued, None, None)?;
-        self.runtime.db.update_download_retry(id, job.retry_count, None)?;
-        self.runtime.db.update_progress(
-            id,
-            &DownloadProgressEvent {
-                id: id.into(),
-                status: DownloadStatus::Queued,
-                progress_pct: 0.0,
-                speed_bytes_per_sec: None,
-                eta_sec: None,
-                downloaded_bytes: 0,
-                total_bytes: None,
-            },
-        )?;
+        self.runtime.db.update_download_retry(id, 0, None)?;
         self.enqueue(id.into())?;
         self.emit_job(id).await
     }
@@ -612,7 +655,15 @@ async fn run_download(
 }
 
 fn is_temporary_error(error: &CoreError) -> bool {
-    matches!(error, CoreError::ExternalTool(_) | CoreError::Network(_) | CoreError::Io(_))
+    if !matches!(error, CoreError::ExternalTool(_) | CoreError::Network(_) | CoreError::Io(_)) {
+        return false;
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    if TRANSIENT_ERROR_MARKERS.iter().any(|marker| message.contains(marker)) {
+        return true;
+    }
+    // Unknown errors are retried: a false retry only costs a backoff, a false failure loses the download.
+    !PERMANENT_ERROR_MARKERS.iter().any(|marker| message.contains(marker))
 }
 
 async fn schedule_retry(
@@ -678,7 +729,14 @@ async fn execute_download(
     let validated_url = validate_http_url(&job.url)?;
     let settings = runtime.settings().await;
     set_status(runtime, &job.id, DownloadStatus::Downloading, None).await?;
-    let mut final_path = run_ytdlp(runtime, job, validated_url.as_str(), &settings, cancellation).await?;
+    // Seed the live progress with the persisted values so a resumed attempt never jumps backwards.
+    let latest = runtime.job(&job.id).await.unwrap_or_else(|_| job.clone());
+    let progress_seed = ProgressSeed {
+        pct: latest.progress_pct,
+        downloaded: latest.downloaded_bytes,
+        total: latest.total_bytes,
+    };
+    let mut final_path = run_ytdlp(runtime, job, validated_url.as_str(), &settings, cancellation, progress_seed).await?;
     if cancellation.is_cancelled() {
         return Err(CoreError::InvalidInput("Download wurde unterbrochen".into()));
     }
@@ -867,6 +925,16 @@ fn build_ytdlp_args(
         "--continue".into(),
         "--no-playlist".into(),
         "--newline".into(),
+        // Keep yt-dlp's own retry budget short so the queue regains control and can wait
+        // for the network with a long, power-friendly backoff instead of hot-looping.
+        "--retries".into(),
+        "3".into(),
+        "--fragment-retries".into(),
+        "3".into(),
+        "--socket-timeout".into(),
+        "20".into(),
+        "--retry-sleep".into(),
+        "2".into(),
         // `--print` implicitly enables quiet mode in yt-dlp, which suppresses progress output unless `--progress` is set.
         "--progress".into(),
         "--embed-chapters".into(),
@@ -921,6 +989,7 @@ async fn run_ytdlp(
     validated_url: &str,
     settings: &Settings,
     cancellation: &CancellationToken,
+    progress_seed: ProgressSeed,
 ) -> CoreResult<PathBuf> {
     let mut command = build_ytdlp_command(job, validated_url, settings);
     let mut child = command
@@ -952,7 +1021,12 @@ async fn run_ytdlp(
         }
         text
     });
-    let reader_task = tokio::spawn(read_download_output(runtime.clone(), job.id.clone(), stdout));
+    let reader_task = tokio::spawn(read_download_output(
+        runtime.clone(),
+        job.id.clone(),
+        stdout,
+        progress_seed,
+    ));
     let status = tokio::select! {
         status = child.wait() => status?,
         _ = cancellation.cancelled() => {
@@ -981,10 +1055,14 @@ async fn read_download_output(
     runtime: CoreRuntime,
     job_id: String,
     stdout: tokio::process::ChildStdout,
+    seed: ProgressSeed,
 ) -> (Option<PathBuf>, Option<CoreError>) {
     let mut lines = BufReader::new(stdout).lines();
     let mut final_path = None;
     let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut high_water_pct = seed.pct;
+    let mut high_water_downloaded = seed.downloaded;
+    let mut high_water_total = seed.total;
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
@@ -998,14 +1076,22 @@ async fn read_download_output(
                     continue;
                 }
                 last_emit = Instant::now();
+                // `yt-dlp` reports per-phase counters that restart at zero on resume;
+                // clamping to the persisted values keeps the UI bar moving forward only.
+                let progress_pct = progress.progress_pct().max(high_water_pct);
+                high_water_pct = progress_pct;
+                let downloaded_bytes = progress.downloaded_bytes.max(high_water_downloaded);
+                high_water_downloaded = downloaded_bytes;
+                let total_bytes = progress.total_bytes.or(high_water_total);
+                high_water_total = total_bytes;
                 let event = DownloadProgressEvent {
                     id: job_id.clone(),
                     status: DownloadStatus::Downloading,
-                    progress_pct: progress.progress_pct(),
+                    progress_pct,
                     speed_bytes_per_sec: progress.speed_bytes_per_sec,
                     eta_sec: progress.eta_sec,
-                    downloaded_bytes: progress.downloaded_bytes,
-                    total_bytes: progress.total_bytes,
+                    downloaded_bytes,
+                    total_bytes,
                 };
                 if let Err(error) = runtime.db.update_progress(&job_id, &event) {
                     return (final_path, Some(error));
@@ -1136,6 +1222,41 @@ mod tests {
         assert!(args.contains(&"--newline".to_string()));
         assert!(args.contains(&"--print".to_string()));
         assert!(args.contains(&PROGRESS_TEMPLATE.to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["--retries", "3"]));
+        assert!(args.windows(2).any(|pair| pair == ["--fragment-retries", "3"]));
+        assert!(args.windows(2).any(|pair| pair == ["--socket-timeout", "20"]));
+    }
+
+    #[test]
+    fn network_errors_are_retried_and_permanent_errors_fail() {
+        let dns_failure = CoreError::ExternalTool(
+            "yt-dlp (exit status: 1): ERROR: [download] Got error: HTTPSConnection(\
+             host='rr3---sn-u0g3uxax3-pnuez.googlevideo.com', port=443): Failed to resolve \
+             'rr3---sn-u0g3uxax3-pnuez.googlevideo.com' ([Errno 8] nodename nor servname \
+             provided, or not known). Giving up after 10 retries"
+                .into(),
+        );
+        assert!(is_temporary_error(&dns_failure));
+        assert!(is_temporary_error(&CoreError::ExternalTool(
+            "ERROR: unable to download video data: HTTP Error 503: Service Unavailable".into()
+        )));
+        assert!(!is_temporary_error(&CoreError::ExternalTool(
+            "ERROR: [youtube] dQw4w9WgXcQ: Video unavailable".into()
+        )));
+        assert!(!is_temporary_error(&CoreError::ExternalTool(
+            "ERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in if you've been granted access".into()
+        )));
+        assert!(!is_temporary_error(&CoreError::InvalidInput(
+            "Formatwahl darf nicht leer sein".into()
+        )));
+    }
+
+    #[test]
+    fn retry_backoff_grows_and_stays_capped() {
+        assert_eq!(retry_delay(0), Duration::from_secs(5));
+        assert_eq!(retry_delay(1), Duration::from_secs(10));
+        assert_eq!(retry_delay(4), Duration::from_secs(80));
+        assert_eq!(retry_delay(99), Duration::from_secs(600));
     }
 
     #[cfg(unix)]

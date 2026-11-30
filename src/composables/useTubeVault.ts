@@ -46,6 +46,7 @@ const onlineState = ref<OnlineUrlEvent | null>(null)
 const firefoxAccessWarning = ref<string | null>(null)
 const offlineFallbackBanner = ref(false)
 const isCheckingConnectivity = ref(false)
+let startupResumeDone = false
 const startupError = ref<string | null>(null)
 const isLoading = ref(true)
 const search = ref('')
@@ -252,6 +253,17 @@ async function syncFirefoxSession(): Promise<boolean> {
   }
 }
 
+async function resumePersistedDownloads(): Promise<void> {
+  if (startupResumeDone || !isTauriRuntime()) return
+  startupResumeDone = true
+  try {
+    await api.resumePendingDownloadsOnStartup()
+    await refreshDownloads()
+  } catch (error) {
+    notify(`Offene Downloads konnten nicht fortgesetzt werden: ${errorMessage(error)}`)
+  }
+}
+
 async function checkConnectivityAndResume(): Promise<void> {
   if (isCheckingConnectivity.value) return
   isCheckingConnectivity.value = true
@@ -262,12 +274,6 @@ async function checkConnectivityAndResume(): Promise<void> {
       if (shouldShowOnlineWebview.value) await setOnlineVisibility(true)
       offlineFallbackBanner.value = false
       void syncFirefoxSession()
-      try {
-        await api.resumePendingDownloadsOnStartup()
-        await refreshDownloads()
-      } catch (error) {
-        notify(`Offene Downloads konnten nicht fortgesetzt werden: ${errorMessage(error)}`)
-      }
     } else {
       await setOnlineVisibility(false)
       activeMode.value = 'offline'
@@ -596,6 +602,9 @@ async function initialize(): Promise<void> {
     downloads.value = downloadResult
     void refreshNetworkState()
     await refreshVideos()
+    // Resume persisted jobs regardless of the connectivity check: the queue pauses
+    // itself when the network is missing and continues once it is back.
+    await resumePersistedDownloads()
     if (!disposed) {
       isLoading.value = false
       void checkConnectivityAndResume()
